@@ -1161,6 +1161,126 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "planeweaver-api"
+version = "0.1.0"
+dependencies = [
+ "planeweaver-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "planeweaver-backend-client"
+version = "0.1.0"
+dependencies = [
+ "planeweaver-api",
+ "planeweaver-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "planeweaver-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "planeweaver-extension-api"
+version = "0.1.0"
+dependencies = [
+ "planeweaver-core",
+ "planeweaver-extension-sdk",
+ "serde",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "planeweaver-extension-host"
+version = "0.1.0"
+dependencies = [
+ "planeweaver-core",
+ "planeweaver-extension-api",
+ "planeweaver-extension-sdk",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "wasmtime",
+ "wat",
+]
+
+[[package]]
+name = "planeweaver-extension-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "planeweaver-legacy"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "planeweaver-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "planeweaver-render"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "bytemuck",
+ "image",
+ "planeweaver-core",
+ "planeweaver-viewer",
+ "pollster",
+ "serde_json",
+ "thiserror",
+ "uuid",
+ "wgpu",
+]
+
+[[package]]
+name = "planeweaver-store"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "markdown",
+ "planeweaver-core",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "planeweaver-viewer"
+version = "0.1.0"
+dependencies = [
+ "planeweaver-core",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1248,126 +1368,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "pw-api"
-version = "0.1.0"
-dependencies = [
- "pw-core",
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "pw-backend-client"
-version = "0.1.0"
-dependencies = [
- "pw-api",
- "pw-core",
- "serde",
- "serde_json",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "pw-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "pw-extension-api"
-version = "0.1.0"
-dependencies = [
- "pw-core",
- "pw-extension-sdk",
- "serde",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "pw-extension-host"
-version = "0.1.0"
-dependencies = [
- "pw-core",
- "pw-extension-api",
- "pw-extension-sdk",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "wasmtime",
- "wat",
-]
-
-[[package]]
-name = "pw-extension-sdk"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "pw-legacy"
-version = "0.1.0"
-dependencies = [
- "image",
- "pw-core",
- "serde",
- "serde_json",
- "thiserror",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "pw-render"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "bytemuck",
- "image",
- "pollster",
- "pw-core",
- "pw-viewer",
- "serde_json",
- "thiserror",
- "uuid",
- "wgpu",
-]
-
-[[package]]
-name = "pw-store"
-version = "0.1.0"
-dependencies = [
- "image",
- "markdown",
- "pw-core",
- "serde",
- "serde_json",
- "serde_yaml",
- "thiserror",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "pw-viewer"
-version = "0.1.0"
-dependencies = [
- "pw-core",
- "serde",
- "serde_json",
- "uuid",
 ]
 
 [[package]]

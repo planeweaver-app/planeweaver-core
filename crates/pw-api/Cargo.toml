@@ -1,10 +1,19 @@
 [package]
-name = "pw-api"
+name = "planeweaver-api"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Wire types shared by the Planeweaver backend and its clients. A projection of pw-core, never a fork of it."
+
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/planeweaver-api"
+readme = "README.md"
+keywords = ["api", "wire-format", "dnd", "tabletop", "sync"]
+
+[lib]
+name = "pw_api"
 
 [dependencies]
 pw-core = { workspace = true }

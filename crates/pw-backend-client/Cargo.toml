@@ -1,10 +1,19 @@
 [package]
-name = "pw-backend-client"
+name = "planeweaver-backend-client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "HTTP and WebSocket client for the optional Planeweaver backend."
+
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/planeweaver-backend-client"
+readme = "README.md"
+keywords = ["sync", "offline-first", "api", "dnd", "tabletop"]
+
+[lib]
+name = "pw_backend_client"
 
 [dependencies]
 pw-core = { workspace = true }

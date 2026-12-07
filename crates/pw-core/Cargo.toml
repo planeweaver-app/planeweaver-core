@@ -1,10 +1,19 @@
 [package]
-name = "pw-core"
+name = "planeweaver-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Pure domain model for Planeweaver: map documents, fog of war, projection, tokens, sync semantics. No UI, no IO, no GPU."
+
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/planeweaver-core"
+readme = "README.md"
+keywords = ["dnd", "tabletop", "map", "fog-of-war", "no-ui"]
+
+[lib]
+name = "pw_core"
 
 [dependencies]
 serde = { workspace = true }

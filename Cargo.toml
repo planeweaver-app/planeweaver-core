@@ -17,19 +17,23 @@ members = [
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
-license = "Apache-2.0"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/Planeweaver/planeweaver-core"
+homepage = "https://github.com/Planeweaver/planeweaver-core"
 
+# The published package names are planeweaver-*; the keys stay pw-* so the
+# library names, and therefore every `use pw_core::…` line, are unchanged.
 [workspace.dependencies]
-pw-core = { path = "crates/pw-core" }
-pw-viewer = { path = "crates/pw-viewer" }
-pw-render = { path = "crates/pw-render" }
-pw-store = { path = "crates/pw-store" }
-pw-legacy = { path = "crates/pw-legacy" }
-pw-api = { path = "crates/pw-api" }
-pw-backend-client = { path = "crates/pw-backend-client" }
-pw-extension-sdk = { path = "crates/pw-extension-sdk" }
-pw-extension-api = { path = "crates/pw-extension-api" }
-pw-extension-host = { path = "crates/pw-extension-host" }
+pw-core = { package = "planeweaver-core", path = "crates/pw-core" }
+pw-viewer = { package = "planeweaver-viewer", path = "crates/pw-viewer" }
+pw-render = { package = "planeweaver-render", path = "crates/pw-render" }
+pw-store = { package = "planeweaver-store", path = "crates/pw-store" }
+pw-legacy = { package = "planeweaver-legacy", path = "crates/pw-legacy" }
+pw-api = { package = "planeweaver-api", path = "crates/pw-api" }
+pw-backend-client = { package = "planeweaver-backend-client", path = "crates/pw-backend-client" }
+pw-extension-sdk = { package = "planeweaver-extension-sdk", path = "crates/pw-extension-sdk" }
+pw-extension-api = { package = "planeweaver-extension-api", path = "crates/pw-extension-api" }
+pw-extension-host = { package = "planeweaver-extension-host", path = "crates/pw-extension-host" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

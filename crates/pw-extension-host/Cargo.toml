@@ -1,10 +1,20 @@
 [package]
-name = "pw-extension-host"
+name = "planeweaver-extension-host"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Loads and supervises Planeweaver extensions."
+
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/planeweaver-extension-host"
+readme = "README.md"
+keywords = ["extensions", "wasm", "wasmtime", "sandbox", "dnd"]
+categories = ["wasm"]
+
+[lib]
+name = "pw_extension_host"
 
 [features]
 # Wasmtime is large (tens of megabytes in a release binary and minutes of

@@ -1,10 +1,19 @@
 [package]
-name = "pw-store"
+name = "planeweaver-store"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Local, offline-first persistence: SQLite document store and content-addressed asset store."
+
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/planeweaver-store"
+readme = "README.md"
+keywords = ["storage", "offline-first", "dnd", "tabletop", "assets"]
+
+[lib]
+name = "pw_store"
 
 [dependencies]
 pw-core = { workspace = true }

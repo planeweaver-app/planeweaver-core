@@ -1,10 +1,20 @@
 [package]
-name = "pw-viewer"
+name = "planeweaver-viewer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Shared projection viewer: turns a map document into a backend-agnostic draw list. No UI framework, no GPU."
+
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/planeweaver-viewer"
+readme = "README.md"
+keywords = ["projection", "draw-list", "dnd", "tabletop", "no-ui"]
+categories = ["graphics", "rendering"]
+
+[lib]
+name = "pw_viewer"
 
 [dependencies]
 pw-core = { workspace = true }
