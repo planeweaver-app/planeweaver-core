@@ -20,6 +20,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: render tests honour CARGO_TARGET_DIR
+        run: |
+          CARGO_TARGET_DIR="$RUNNER_TEMP/pw-inspect" \
+            cargo test -p planeweaver-render --test label_contrast --locked
+          test ! -e target
       - run: cargo test --workspace --locked
       - name: no committed binary carries a home path
         run: tools/dev/check-fixtures.sh

@@ -13,8 +13,10 @@
 //! label, no halo — to show that the test catches the failure it was
 //! written for: on the fog it finds nothing to read.
 //!
-//! The frames are written to `target/inspect/label-contrast/` so the result
-//! can be looked at as well as counted.
+//! The frames are written to `$CARGO_TARGET_DIR/inspect/label-contrast/`
+//! (`target/` when the variable is unset) so the result can be looked at as
+//! well as counted, and the directory is removed when the test passes. A test
+//! must not leave a repository-local target behind.
 
 use std::path::{Path, PathBuf};
 
@@ -256,7 +258,13 @@ fn render(
 }
 
 fn output_directory() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/inspect/label-contrast")
+    // Honour the build's target directory: a test that wrote into the
+    // checkout's `target/` recreated a repository-local target even when the
+    // build itself used a shared one.
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    target.join("inspect/label-contrast")
 }
 
 fn save_png(path: &Path, pixels: &[u8]) {
@@ -437,4 +445,8 @@ fn a_label_reads_on_a_bright_map_and_on_the_opaque_fog() {
         legacy_contrast.ink,
         legacy_contrast.max_delta
     );
+
+    // Leave nothing behind. A failing run keeps the frames, which is when a
+    // person wants to look at them.
+    std::fs::remove_dir_all(&directory).expect("the inspect directory is removed");
 }
