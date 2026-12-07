@@ -4,5 +4,5 @@ The WebAssembly guest SDK for extensions: the DTOs, the wire ABI, the `Guest` tr
 
 The package is `planeweaver-extension-sdk`; the library is `pw_extension_sdk`.
 
-Part of [Planeweaver's core](https://github.com/__ORG__/planeweaver-core).
+Part of [Planeweaver's core](https://github.com/planeweaver-app/planeweaver-core).
 Licensed Apache-2.0.

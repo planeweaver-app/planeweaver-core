@@ -4,5 +4,5 @@ Finds, loads and supervises extensions. Wasmtime is behind the off-by-default `w
 
 The package is `planeweaver-extension-host`; the library is `pw_extension_host`.
 
-Part of [Planeweaver's core](https://github.com/__ORG__/planeweaver-core).
+Part of [Planeweaver's core](https://github.com/planeweaver-app/planeweaver-core).
 Licensed AGPL-3.0-or-later.

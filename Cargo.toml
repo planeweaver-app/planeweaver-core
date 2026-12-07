@@ -21,8 +21,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/__ORG__/planeweaver-core"
-homepage = "https://github.com/__ORG__/planeweaver-core"
+repository = "https://github.com/planeweaver-app/planeweaver-core"
+homepage = "https://github.com/planeweaver-app/planeweaver-core"
 
 # The published package names are planeweaver-*; the keys stay pw-* so the
 # library names, and therefore every `use pw_core::…` line, are unchanged.

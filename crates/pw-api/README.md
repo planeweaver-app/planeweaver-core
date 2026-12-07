@@ -4,5 +4,5 @@ The versioned wire types shared with the server. A projection of the domain type
 
 The package is `planeweaver-api`; the library is `pw_api`.
 
-Part of [Planeweaver's core](https://github.com/__ORG__/planeweaver-core).
+Part of [Planeweaver's core](https://github.com/planeweaver-app/planeweaver-core).
 Licensed AGPL-3.0-or-later.

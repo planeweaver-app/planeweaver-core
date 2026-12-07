@@ -1,6 +1,6 @@
 # planeweaver-core
 
-[Planeweaver](https://github.com/__ORG__/planeweaver-core) 的共享 Rust
+[Planeweaver](https://github.com/planeweaver-app/planeweaver-core) 的共享 Rust
 核心：领域模型、绘制列表、wgpu 渲染器、本地存储和扩展边界。桌面客户端、服务端的
 WebAssembly 客户端和移动端伴侣都构建在这些 crate 之上。
 
@@ -38,4 +38,4 @@ Apache-2.0，以免第三方扩展因为链接它而被迫进入 copyleft。见
 [`docs/licensing.md`](docs/licensing.md)。
 
 美术资源为 CC BY 4.0；名称与图标适用
-[商标政策](https://github.com/__ORG__/.github/blob/main/TRADEMARK.md)。
+[商标政策](https://github.com/planeweaver-app/.github/blob/main/TRADEMARK.md)。
