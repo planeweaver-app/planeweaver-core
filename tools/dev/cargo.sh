@@ -15,6 +15,10 @@
 # The shared target directory is opt-in. A plain clone builds into target/;
 # the maintainer's wrapper sets PLANEWEAVER_SHARED_TARGET=1 and
 # PLANEWEAVER_BUILD_DIR so every repository reuses one cache.
+#
+# When PLANEWEAVER_GIT_CONFIG is set, Cargo fetches git dependencies through
+# the git CLI with that global config, which is how the placeholder core URL
+# resolves to ../core locally without touching a committed manifest.
 set -euo pipefail
 
 lock="${PLANEWEAVER_BUILD_LOCK:-${TMPDIR:-/tmp}/planeweaver-build.lock}"
@@ -29,6 +33,11 @@ fi
 
 if [[ "${PLANEWEAVER_SHARED_TARGET:-0}" == "1" && -n "${PLANEWEAVER_BUILD_DIR:-}" ]]; then
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PLANEWEAVER_BUILD_DIR/target-agents}"
+fi
+
+if [[ -n "${PLANEWEAVER_GIT_CONFIG:-}" ]]; then
+    export GIT_CONFIG_GLOBAL="$PLANEWEAVER_GIT_CONFIG"
+    export CARGO_NET_GIT_FETCH_WITH_CLI=true
 fi
 
 if ! [[ "${CARGO_BUILD_JOBS:-}" =~ ^[0-9]+$ ]]; then
