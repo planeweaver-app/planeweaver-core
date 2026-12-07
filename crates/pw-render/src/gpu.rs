@@ -25,6 +25,7 @@
 //! renderer holds a borrowed grid and cannot clear it itself. Until they are
 //! cleared, they are uploaded again on every frame.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -80,6 +81,45 @@ const WHITE_KEY: &str = "\u{0}white";
 
 /// The key the glyph atlas is stored under.
 const ATLAS_KEY: &str = "\u{0}atlas";
+
+/// The row pitch and size of one texture upload, recorded for the tests.
+///
+/// A native wgpu backend tolerates an unaligned row pitch by copying the
+/// rows into a staging buffer of its own, so a pitch the texture-copy
+/// contract forbids can still render on this machine. The tests assert the
+/// contract on what the renderer actually handed the queue, instead of
+/// relying on a driver to reject it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct UploadLayout {
+    format: &'static str,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static UPLOADS: std::cell::RefCell<Vec<UploadLayout>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record_upload(format: &'static str, width: u32, height: u32, bytes_per_row: u32) {
+    UPLOADS.with(|uploads| {
+        uploads.borrow_mut().push(UploadLayout {
+            format,
+            width,
+            height,
+            bytes_per_row,
+        });
+    });
+}
+
+#[cfg(test)]
+fn take_uploads() -> Vec<UploadLayout> {
+    UPLOADS.with(|uploads| std::mem::take(&mut *uploads.borrow_mut()))
+}
 
 /// The font labels are rasterised from.
 ///
@@ -1014,6 +1054,10 @@ impl Renderer {
             if let Some(fog) = fog {
                 let width = upload.max_x - upload.min_x + 1;
                 let height = upload.max_y - upload.min_y + 1;
+                let pitch = upload_pitch(width);
+                let region = pack_rows(&patch, width, height);
+                #[cfg(test)]
+                record_upload("R8Unorm", width, height, pitch);
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &fog.texture,
@@ -1025,10 +1069,10 @@ impl Renderer {
                         },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    &patch,
+                    &region,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(width),
+                        bytes_per_row: Some(pitch),
                         rows_per_image: Some(height),
                     },
                     wgpu::Extent3d {
@@ -1159,6 +1203,10 @@ impl Renderer {
         }
 
         if let Some(texture) = self.textures.get(ATLAS_KEY) {
+            let pitch = upload_pitch(raster.width);
+            let coverage = pack_rows(&raster.coverage, raster.width, raster.height);
+            #[cfg(test)]
+            record_upload("R8Unorm", raster.width, raster.height, pitch);
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture.texture,
@@ -1170,10 +1218,10 @@ impl Renderer {
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &raster.coverage,
+                &coverage,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(raster.width),
+                    bytes_per_row: Some(pitch),
                     rows_per_image: Some(raster.height),
                 },
                 wgpu::Extent3d {
@@ -1243,6 +1291,9 @@ impl Renderer {
     }
 
     /// Upload an RGBA image and make a bind group for it.
+    ///
+    /// Its row pitch is four times the width, so it is packed to the
+    /// 256-byte pitch a texture copy needs like the fog's rows are.
     fn upload_rgba(&self, key: &str, width: u32, height: u32, rgba: &[u8]) -> Texture {
         let width = width.max(1);
         let height = height.max(1);
@@ -1260,6 +1311,11 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let bytes_per_row = width * 4;
+        let pitch = upload_pitch(bytes_per_row);
+        let pixels = pack_rows(rgba, bytes_per_row, height);
+        #[cfg(test)]
+        record_upload("Rgba8Unorm", width, height, pitch);
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -1267,10 +1323,10 @@ impl Renderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            rgba,
+            &pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * 4),
+                bytes_per_row: Some(pitch),
                 rows_per_image: Some(height),
             },
             wgpu::Extent3d {
@@ -1286,6 +1342,10 @@ impl Renderer {
     }
 
     /// Upload the fog's alpha texture.
+    ///
+    /// An `R8` row is one byte per cell, so the row pitch is the grid's
+    /// width; it is padded to the 256-byte pitch a texture copy needs,
+    /// which is what lets a grid of any width upload correctly.
     fn upload_r8(&self, key: &str, width: u32, height: u32, bytes: &[u8]) -> Texture {
         let width = width.max(1);
         let height = height.max(1);
@@ -1303,6 +1363,10 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let pitch = upload_pitch(width);
+        let rows = pack_rows(bytes, width, height);
+        #[cfg(test)]
+        record_upload("R8Unorm", width, height, pitch);
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -1310,10 +1374,10 @@ impl Renderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            bytes,
+            &rows,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width),
+                bytes_per_row: Some(pitch),
                 rows_per_image: Some(height),
             },
             wgpu::Extent3d {
@@ -1360,7 +1424,7 @@ impl Renderer {
 
 /// Copy one rectangle of a row-major texture into a row-packed patch.
 ///
-/// This is what `queue.write_texture` is handed: the rows of the region
+/// This is what the padded upload is built from: the rows of the region
 /// without the rest of the texture's row. The scratch buffer is reused
 /// between regions so that a frame with thirty rectangles does not allocate
 /// thirty times.
@@ -1373,6 +1437,41 @@ fn write_patch(data: &[u8], columns: u32, region: CellRegion, out: &mut Vec<u8>)
         let start = (y * columns + region.min_x) as usize;
         out.extend_from_slice(&data[start..start + width as usize]);
     }
+}
+
+/// The row pitch a texture upload needs, in bytes.
+///
+/// A texture copy lays its rows out at a byte pitch, and that pitch has to be
+/// a multiple of [`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`]. An `R8` fog grid's
+/// pitch is its width and an RGBA image's is four times its width, neither of
+/// which is aligned for every map. Padding the pitch here is what lets a grid
+/// of any width upload correctly; the texture itself keeps its size and its
+/// sampling.
+fn upload_pitch(bytes_per_row: u32) -> u32 {
+    bytes_per_row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+}
+
+/// Pack tightly packed rows into the padded pitch an upload needs.
+///
+/// A row that already sits at the padded pitch is borrowed instead of copied;
+/// an RGBA map image is the common case on either side of that. A buffer too
+/// short for the declared geometry is passed through unchanged, so a
+/// degenerate texture still fails the way it did rather than panicking here.
+fn pack_rows(bytes: &[u8], bytes_per_row: u32, rows: u32) -> Cow<'_, [u8]> {
+    let pitch = upload_pitch(bytes_per_row);
+    let row = bytes_per_row as usize;
+    let rows = rows as usize;
+    if pitch == bytes_per_row || row == 0 || rows == 0 || bytes.len() < row * rows {
+        return Cow::Borrowed(bytes);
+    }
+    let stride = pitch as usize;
+    let mut packed = vec![0u8; stride * rows];
+    for index in 0..rows {
+        let src = index * row;
+        let dst = index * stride;
+        packed[dst..dst + row].copy_from_slice(&bytes[src..src + row]);
+    }
+    Cow::Owned(packed)
 }
 
 /// Rasterise a single line of text into coverage, one byte per texel.
@@ -2218,6 +2317,200 @@ mod tests {
         }
     }
 
+    /// A flat, bright battle map, so the only thing under test is the fog.
+    ///
+    /// The picture is 64 texels across, which is 256 bytes of RGBA: its own
+    /// upload is aligned, so a failure here cannot be the map image's row
+    /// pitch.
+    struct FlatMap;
+
+    /// The tone the flat map is uploaded at, byte for byte.
+    const FLAT_MAP: (u8, u8, u8) = (200, 180, 160);
+
+    impl AssetSource for FlatMap {
+        fn pixels(&mut self, _asset: &AssetRef) -> Option<AssetImage> {
+            let mut rgba = Vec::with_capacity(64 * 64 * 4);
+            for _ in 0..64 * 64 {
+                rgba.extend_from_slice(&[FLAT_MAP.0, FLAT_MAP.1, FLAT_MAP.2, 255]);
+            }
+            Some(AssetImage {
+                width: 64,
+                height: 64,
+                rgba,
+            })
+        }
+    }
+
+    /// The players' view has to draw a fog grid whose width is not a multiple
+    /// of 256.
+    ///
+    /// A texture upload's row pitch is a byte count, and `R8Unorm` makes it
+    /// the grid's width. 3640 is not a multiple of 256, and the players'
+    /// published fog is exactly that wide, so the upload has to pad its rows
+    /// instead of handing the row's own width to the copy. The map is 3640 x
+    /// 700, whose recommended fog resolution is one cell per pixel: the
+    /// renderer's whole-texture upload therefore has a pitch of 3640.
+    ///
+    /// The picture is checked in pixels, at cells whose fog state is known:
+    /// a revealed cell is the flat map's own tone, a shrouded one is the
+    /// players' opaque black, and a revealed island inside the shrouded half
+    /// stays at the island's coordinates rather than sliding with a wrong
+    /// stride.
+    #[test]
+    fn the_players_view_uploads_a_fog_grid_that_is_not_256_aligned() {
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU on this machine: the renderer was not exercised");
+            return;
+        };
+
+        const WIDTH: u32 = 3640;
+        const HEIGHT: u32 = 700;
+
+        let mut map = MapDocument::new("Wide", GridSpec::new(70, WIDTH, HEIGHT));
+        assert_eq!(
+            map.fog_resolution(),
+            (WIDTH, HEIGHT),
+            "one fog cell per map pixel, so the grid is 3640 cells wide"
+        );
+        assert_ne!(WIDTH % 256, 0, "3640 is the unaligned case");
+        map.layers.push(pw_core::map::Layer::new(
+            uuid::Uuid::new_v4(),
+            "map",
+            pw_core::map::LayerKind::MapImage {
+                asset: AssetRef::new("flat-map"),
+            },
+        ));
+
+        // A revealed left band reaching every row, and a revealed island in
+        // the shrouded half. The band says whether a row was uploaded at all;
+        // the island says whether a row landed at its own y.
+        let at = Hlc::new(1, 0, [0; 16]);
+        for y in 0..HEIGHT {
+            for x in 0..900 {
+                map.fog.reveal(pw_core::grid::Cell::new(x, y), at);
+            }
+        }
+        for y in 200..400 {
+            for x in 2400..2800 {
+                map.fog.reveal(pw_core::grid::Cell::new(x, y), at);
+            }
+        }
+
+        // The players' copy is built from the published snapshot, the way
+        // the player window builds it, not from the DM's working grid.
+        map.publish_fog();
+        let published = map.published_fog().expect("published").clone();
+        let mut player = map.clone();
+        player.fog = FogGrid::from_published(&published);
+
+        let projection = Projection::new(
+            Camera {
+                center: pw_core::Point::new(WIDTH as f32 / 2.0, HEIGHT as f32 / 2.0),
+                zoom: 1.0,
+            },
+            Viewport {
+                width: WIDTH as f32,
+                height: HEIGHT as f32,
+                device_pixel_ratio: 1.0,
+            },
+        );
+        let viewer = Viewer::new(ViewOptions {
+            player_view: true,
+            show_grid: false,
+            show_lights: false,
+            selected_token: None,
+        });
+        let list = viewer.build(&player, &projection);
+
+        let mut renderer =
+            Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm).expect("the renderer");
+        let pixels = renderer
+            .render_to_pixels(&list, WIDTH, HEIGHT, &mut FlatMap)
+            .expect("the players' frame");
+
+        // The upload's row pitch has to obey the texture-copy contract. A
+        // native wgpu backend hides a violation by staging the rows itself,
+        // so the layout the renderer handed the queue is checked here as well
+        // as the pixels: the fog's rows are 3640 bytes, not a multiple of 256.
+        assert_aligned_uploads(take_uploads());
+
+        // Known positions, at two heights: the revealed band is the map, the
+        // hidden side is the players' opaque black, and the island is the map
+        // again at its own x and y.
+        for (x, y) in [(450, 100), (450, 350), (450, 600)] {
+            assert_eq!(
+                rgb_at_width(&pixels, WIDTH, x, y),
+                FLAT_MAP,
+                "the revealed cell at {x},{y} must be the map's own tone"
+            );
+        }
+        for (x, y) in [(1600, 100), (1600, 350), (1600, 600), (3300, 650)] {
+            assert_eq!(
+                rgb_at_width(&pixels, WIDTH, x, y),
+                (0, 0, 0),
+                "the shrouded cell at {x},{y} must be the players' opaque black"
+            );
+        }
+        for (x, y) in [(2600, 300), (2700, 350)] {
+            assert_eq!(
+                rgb_at_width(&pixels, WIDTH, x, y),
+                FLAT_MAP,
+                "the revealed island at {x},{y} must be at its own coordinates"
+            );
+        }
+
+        // And the frame as a whole is neither one uniform colour nor black:
+        // it is the map where the fog is revealed and the fog where it is not.
+        let mut map_pixels = 0u32;
+        let mut fog_pixels = 0u32;
+        for pixel in pixels.as_chunks::<4>().0 {
+            match (pixel[0], pixel[1], pixel[2]) {
+                FLAT_MAP => map_pixels += 1,
+                (0, 0, 0) => fog_pixels += 1,
+                _ => {}
+            }
+        }
+        assert!(
+            map_pixels > 100_000 && fog_pixels > 100_000,
+            "the players' frame must show both the map and the fog, got \
+             {map_pixels} map pixels and {fog_pixels} fog pixels of {}",
+            WIDTH * HEIGHT
+        );
+
+        // The player window keeps its renderer between publishes, so the
+        // second publish uploads only the rectangle the edit changed. That
+        // band is unaligned too (its origin and width are cell coordinates),
+        // and it has to land on the texture at the same cells.
+        let previous = published;
+        for y in 450..500 {
+            for x in 1600..1660 {
+                map.fog.reveal(pw_core::grid::Cell::new(x, y), at);
+            }
+        }
+        map.publish_fog();
+        let next = map.published_fog().expect("published again").clone();
+        assert!(
+            player.fog.apply_published(&previous, &next).is_some(),
+            "the newly revealed patch is a change the renderer has to upload"
+        );
+        let list = viewer.build(&player, &projection);
+        let pixels = renderer
+            .render_to_pixels(&list, WIDTH, HEIGHT, &mut FlatMap)
+            .expect("the players' frame after a dirty band");
+        assert_eq!(
+            rgb_at_width(&pixels, WIDTH, 1630, 475),
+            FLAT_MAP,
+            "the band revealed by the second publish must be at its own cells"
+        );
+        assert_eq!(
+            rgb_at_width(&pixels, WIDTH, 1630, 550),
+            (0, 0, 0),
+            "the cells the second publish did not touch stay shrouded"
+        );
+        // The dirty band's own upload is unaligned too.
+        assert_aligned_uploads(take_uploads());
+    }
+
     /// An asset source with a bright map and one deliberately asymmetric
     /// token image: its left half red, its right half blue.
     struct TurnedToken;
@@ -2246,8 +2539,177 @@ mod tests {
     }
 
     fn rgb_at(pixels: &[u8], x: u32, y: u32) -> (u8, u8, u8) {
-        let start = ((y * 700 + x) * 4) as usize;
+        rgb_at_width(pixels, 700, x, y)
+    }
+
+    fn rgb_at_width(pixels: &[u8], width: u32, x: u32, y: u32) -> (u8, u8, u8) {
+        let start = ((y * width + x) * 4) as usize;
         (pixels[start], pixels[start + 1], pixels[start + 2])
+    }
+
+    /// The pitch is aligned for every width, and packing keeps each row's
+    /// bytes at that pitch.
+    #[test]
+    fn packing_rows_aligns_the_pitch_and_keeps_the_bytes() {
+        for width in [1u32, 63, 64, 255, 256, 257, 700, 3640, 3641, 4096] {
+            let pitch = upload_pitch(width);
+            assert_eq!(
+                pitch % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+                0,
+                "a {width}-byte row was padded to {pitch}"
+            );
+            assert!(pitch >= width, "padding never drops a row's bytes");
+
+            let rows = 3u32;
+            let data: Vec<u8> = (0..(width * rows) as usize)
+                .map(|index| (index % 251) as u8)
+                .collect();
+            let packed = pack_rows(&data, width, rows);
+            assert_eq!(packed.len(), (pitch * rows) as usize);
+            for row in 0..rows as usize {
+                let src = row * width as usize;
+                let dst = row * pitch as usize;
+                assert_eq!(
+                    &packed[dst..dst + width as usize],
+                    &data[src..src + width as usize],
+                    "row {row} of a {width}-byte row"
+                );
+            }
+        }
+    }
+
+    /// A one-colour picture 63 texels across: 252 bytes a row, which is not
+    /// a multiple of 256, so the RGBA upload has to pad it.
+    struct OddImage;
+
+    impl AssetSource for OddImage {
+        fn pixels(&mut self, _asset: &AssetRef) -> Option<AssetImage> {
+            let mut rgba = Vec::with_capacity(63 * 4 * 4);
+            for _ in 0..63 * 4 {
+                rgba.extend_from_slice(&[FLAT_MAP.0, FLAT_MAP.1, FLAT_MAP.2, 255]);
+            }
+            Some(AssetImage {
+                width: 63,
+                height: 4,
+                rgba,
+            })
+        }
+    }
+
+    /// A map image whose width puts its RGBA rows off the 256-byte pitch is
+    /// uploaded correctly, and drawn at its own bytes.
+    ///
+    /// The same mistake as the fog's (`bytes_per_row: width * 4`) lives in
+    /// `upload_rgba`, and a map image is the picture a table looks at.
+    #[test]
+    fn an_unaligned_rgba_image_upload_is_padded() {
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU on this machine: the renderer was not exercised");
+            return;
+        };
+
+        let list = DrawList {
+            items: vec![DrawItem::Image {
+                asset: AssetRef::new("odd-map"),
+                dest: pw_core::Rect::new(0.0, 0.0, 63.0, 4.0),
+                opacity: 1.0,
+                tint: None,
+                clip: None,
+                rotation: 0.0,
+            }],
+            viewport: pw_core::Rect::new(0.0, 0.0, 63.0, 4.0),
+            culled: 0,
+        };
+        let mut renderer =
+            Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm).expect("the renderer");
+        let pixels = renderer
+            .render_to_pixels(&list, 63, 4, &mut OddImage)
+            .expect("the pixels");
+
+        let uploads = take_uploads();
+        assert!(
+            uploads
+                .iter()
+                .any(|upload| upload.format == "Rgba8Unorm" && upload.bytes_per_row != 252),
+            "the 63-texel image's rows are 252 bytes and have to be padded: {uploads:?}"
+        );
+        assert_aligned_uploads(uploads);
+        for (x, y) in [(0, 0), (31, 2), (62, 3)] {
+            assert_eq!(
+                rgb_at_width(&pixels, 63, x, y),
+                FLAT_MAP,
+                "the image's own byte at {x},{y}"
+            );
+        }
+    }
+
+    /// A label's raster is a small `R8` rectangle whose width comes from the
+    /// text, so it is rarely 256-aligned. It goes into the atlas at its own
+    /// pitch, padded.
+    #[test]
+    fn an_unaligned_label_raster_upload_is_padded() {
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU on this machine: the renderer was not exercised");
+            return;
+        };
+
+        let list = DrawList {
+            items: vec![
+                DrawItem::Rect {
+                    dest: pw_core::Rect::new(0.0, 0.0, 200.0, 60.0),
+                    color: pw_viewer::Rgba::new(1.0, 1.0, 1.0, 1.0),
+                },
+                DrawItem::Text {
+                    text: "Planeweaver fog".into(),
+                    origin: pw_core::Point::new(5.0, 5.0),
+                    size: 13.0,
+                    color: pw_viewer::Rgba::BLACK,
+                    align: pw_viewer::TextAlign::Left,
+                },
+            ],
+            viewport: pw_core::Rect::new(0.0, 0.0, 200.0, 60.0),
+            culled: 0,
+        };
+        let mut renderer =
+            Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm).expect("the renderer");
+        renderer
+            .render_to_pixels(&list, 200, 60, &mut OddImage)
+            .expect("the pixels");
+
+        let uploads = take_uploads();
+        assert!(
+            uploads.iter().any(|upload| {
+                upload.format == "R8Unorm"
+                    && upload.width > 1
+                    && upload.width % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0
+            }),
+            "the label's raster is an unaligned R8 upload: {uploads:?}"
+        );
+        assert_aligned_uploads(uploads);
+    }
+
+    /// Every multi-row texture upload must use an aligned row pitch.
+    ///
+    /// A single row has no next row to stride to, so the contract lets it
+    /// keep its own length; every larger upload needs the 256-byte pitch.
+    fn assert_aligned_uploads(uploads: Vec<UploadLayout>) {
+        assert!(!uploads.is_empty(), "the frame uploaded a texture");
+        for upload in uploads {
+            if upload.height <= 1 {
+                continue;
+            }
+            assert_eq!(
+                upload.bytes_per_row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+                0,
+                "{} {}x{} was uploaded with a row pitch of {} bytes; a texture \
+                 upload's pitch must be a multiple of {}",
+                upload.format,
+                upload.width,
+                upload.height,
+                upload.bytes_per_row,
+                wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+            );
+        }
     }
 
     #[test]
