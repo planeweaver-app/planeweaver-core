@@ -4,5 +4,5 @@ The host-side extension API: the in-process `Extension` trait, the context, the 
 
 The package is `planeweaver-extension-api`; the library is `pw_extension_api`.
 
-Part of [Planeweaver's core](https://github.com/Planeweaver/planeweaver-core).
+Part of [Planeweaver's core](https://github.com/__ORG__/planeweaver-core).
 Licensed AGPL-3.0-or-later.

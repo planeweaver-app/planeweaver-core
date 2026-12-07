@@ -4,5 +4,5 @@ The offline-first sync engine: a queue, a push, a pull and the merge path. The t
 
 The package is `planeweaver-backend-client`; the library is `pw_backend_client`.
 
-Part of [Planeweaver's core](https://github.com/Planeweaver/planeweaver-core).
+Part of [Planeweaver's core](https://github.com/__ORG__/planeweaver-core).
 Licensed AGPL-3.0-or-later.

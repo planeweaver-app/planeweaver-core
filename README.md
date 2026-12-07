@@ -1,6 +1,6 @@
 # planeweaver-core
 
-The shared Rust core of [Planeweaver](https://github.com/Planeweaver/planeweaver-core):
+The shared Rust core of [Planeweaver](https://github.com/__ORG__/planeweaver-core):
 the domain model, the draw list, the wgpu renderer, the local store and the
 extension boundary. The desktop client, the server's WebAssembly client and
 the mobile companions all build on these crates.
@@ -40,4 +40,4 @@ that a third-party extension is not forced into copyleft by linking it. See
 [`docs/licensing.md`](docs/licensing.md).
 
 The artwork is CC BY 4.0; the name and icon carry a
-[trademark policy](https://github.com/Planeweaver/.github/blob/main/TRADEMARK.md).
+[trademark policy](https://github.com/__ORG__/.github/blob/main/TRADEMARK.md).

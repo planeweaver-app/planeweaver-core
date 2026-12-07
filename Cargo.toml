@@ -14,12 +14,15 @@ members = [
 ]
 
 [workspace.package]
+# The crates are consumed as a git dependency pinned to a rev; publishing to
+# crates.io is deferred. The version and package metadata stay so the release
+# is ready when it is wanted.
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/Planeweaver/planeweaver-core"
-homepage = "https://github.com/Planeweaver/planeweaver-core"
+repository = "https://github.com/__ORG__/planeweaver-core"
+homepage = "https://github.com/__ORG__/planeweaver-core"
 
 # The published package names are planeweaver-*; the keys stay pw-* so the
 # library names, and therefore every `use pw_core::…` line, are unchanged.

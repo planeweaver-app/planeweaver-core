@@ -4,5 +4,5 @@ The domain model: map documents, fog of war, the projection maths, tokens, hybri
 
 The package is `planeweaver-core`; the library is `pw_core`.
 
-Part of [Planeweaver's core](https://github.com/Planeweaver/planeweaver-core).
+Part of [Planeweaver's core](https://github.com/__ORG__/planeweaver-core).
 Licensed AGPL-3.0-or-later.

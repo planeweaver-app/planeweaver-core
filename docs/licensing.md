@@ -18,7 +18,7 @@ whatever licence its author declares, and the catalogue names it.
 
 The artwork is CC BY 4.0; the product name and icon are not covered by either
 licence and are governed by the
-[trademark policy](https://github.com/Planeweaver/.github/blob/main/TRADEMARK.md).
+[trademark policy](https://github.com/__ORG__/.github/blob/main/TRADEMARK.md).
 
 If you run a modified Planeweaver as a network service, AGPL-3.0 section 13
 requires you to offer the Corresponding Source of the version you run to the
