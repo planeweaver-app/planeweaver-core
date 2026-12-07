@@ -24,16 +24,16 @@ homepage = "https://github.com/Planeweaver/planeweaver-core"
 # The published package names are planeweaver-*; the keys stay pw-* so the
 # library names, and therefore every `use pw_core::…` line, are unchanged.
 [workspace.dependencies]
-pw-core = { package = "planeweaver-core", path = "crates/pw-core" }
-pw-viewer = { package = "planeweaver-viewer", path = "crates/pw-viewer" }
-pw-render = { package = "planeweaver-render", path = "crates/pw-render" }
-pw-store = { package = "planeweaver-store", path = "crates/pw-store" }
-pw-legacy = { package = "planeweaver-legacy", path = "crates/pw-legacy" }
-pw-api = { package = "planeweaver-api", path = "crates/pw-api" }
-pw-backend-client = { package = "planeweaver-backend-client", path = "crates/pw-backend-client" }
-pw-extension-sdk = { package = "planeweaver-extension-sdk", path = "crates/pw-extension-sdk" }
-pw-extension-api = { package = "planeweaver-extension-api", path = "crates/pw-extension-api" }
-pw-extension-host = { package = "planeweaver-extension-host", path = "crates/pw-extension-host" }
+pw-core = { package = "planeweaver-core", version = "0.1.0", path = "crates/pw-core" }
+pw-viewer = { package = "planeweaver-viewer", version = "0.1.0", path = "crates/pw-viewer" }
+pw-render = { package = "planeweaver-render", version = "0.1.0", path = "crates/pw-render" }
+pw-store = { package = "planeweaver-store", version = "0.1.0", path = "crates/pw-store" }
+pw-legacy = { package = "planeweaver-legacy", version = "0.1.0", path = "crates/pw-legacy" }
+pw-api = { package = "planeweaver-api", version = "0.1.0", path = "crates/pw-api" }
+pw-backend-client = { package = "planeweaver-backend-client", version = "0.1.0", path = "crates/pw-backend-client" }
+pw-extension-sdk = { package = "planeweaver-extension-sdk", version = "0.1.0", path = "crates/pw-extension-sdk" }
+pw-extension-api = { package = "planeweaver-extension-api", version = "0.1.0", path = "crates/pw-extension-api" }
+pw-extension-host = { package = "planeweaver-extension-host", version = "0.1.0", path = "crates/pw-extension-host" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
