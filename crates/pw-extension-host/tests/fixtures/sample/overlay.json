@@ -1,0 +1,1 @@
+{"id":"com.planeweaver.extensions.sample.overlay","items":[{"type":"circle","center":[96.0,96.0],"radius":32.0,"color":[0.2,0.85,0.35,0.85]},{"type":"text","origin":[56.0,40.0],"text":"sample","size":18.0,"color":[1.0,1.0,1.0,1.0]}]}

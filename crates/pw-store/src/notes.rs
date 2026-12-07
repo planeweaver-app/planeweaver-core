@@ -1,0 +1,2003 @@
+//! Campaign notes: Markdown files under a campaign's `notes/` directory.
+//!
+//! This is the model under the note editor that comes later. It has no
+//! window and no GPU dependency: it reads Markdown, YAML frontmatter and the
+//! files a note embeds, and it answers what the editor and the map page will
+//! ask — which notes exist, what a note links to, what links back to it, what
+//! it attaches to, and which references no longer resolve.
+//!
+//! # Layout
+//!
+//! A note is a `.md` file anywhere under `<campaign>/notes/`. Attachments are
+//! every other file under that tree; the convention is
+//! `<campaign>/notes/attachments/`, but a note may keep its files in its own
+//! subdirectory. A note references an attachment either with a normal
+//! relative Markdown link (`![](attachments/keep.png)`), resolved from the
+//! note's own directory, or with an Obsidian embed (`![[keep.png]]`), which
+//! is looked for by name under `notes/` when the relative path does not
+//! resolve. Because both the note and its attachments live under `notes/`, a
+//! filesystem copy of the campaign carries the whole note graph.
+//!
+//! # The file
+//!
+//! ```markdown
+//! ---
+//! id: 0d9f5c2e-3d6a-5c1e-8b0d-8f5a2c6e9b11
+//! title: The Keep
+//! maps:
+//!   - maps/Keep.png
+//! characters:
+//!   - Rowan
+//! tags: [keep, factions]       # a field this crate does not interpret
+//! ---
+//!
+//! # The Keep
+//!
+//! The gate is held by [[Rowan|the captain]]. See [[Watchtower#The stair]].
+//! The plan is in ![[attachments/keep-plan.png]].
+//! ```
+//!
+//! The body is CommonMark plus GFM (tables, task lists, strikethrough,
+//! autolinks). `id` and `title` are the fields this crate writes; `maps` and
+//! `characters` attach the note to a map and a character. Every other field
+//! is preserved on a round trip, including nested maps and sequences, so a
+//! note can carry whatever a vault's plugins wrote.
+//!
+//! # References
+//!
+//! * `[[Some note]]` — a note link, optionally `[[Some note|alias]]` and
+//!   `[[Some note#Heading]]`.
+//! * `![[Some note]]` — an embed of a note; it is a note link with an
+//!   embed marker.
+//! * `![[picture.png]]` — an attachment embed.
+//! * `[[map:maps/Keep.png]]` — a map reference. `maps/Keep.png` is a
+//!   campaign-relative path; `[[map:Keep]]` also resolves by map name.
+//! * `[[character:Rowan]]` — a character reference, by name or by id.
+//!
+//! The `map:` and `character:` namespaces are reserved: a note whose title
+//! starts with either is not addressable as a note link. That is what makes
+//! the reference unambiguous — the parser dispatches on the prefix before it
+//! ever looks at a title.
+//!
+//! # Identity
+//!
+//! A note's id is the `id` in its frontmatter. When a note has none — an
+//! external Markdown file, or a file a person created by hand — the id is
+//! derived from the note's path under `notes/`, so it is stable across
+//! scans and across a copy of the campaign, but not across a rename. Adding
+//! `id:` to the frontmatter pins it. Notes created here and notes imported
+//! from a vault always get one.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+use markdown::mdast::Node;
+use markdown::ParseOptions;
+use serde_yaml::{Mapping, Value};
+use uuid::Uuid;
+
+use crate::characters::CharacterStore;
+use crate::library::{is_image_path, Campaign};
+
+/// The directory that holds a campaign's notes.
+pub const NOTES_DIR: &str = "notes";
+
+/// The conventional name for the directory that holds a note's files.
+pub const ATTACHMENTS_DIR: &str = "attachments";
+
+/// The frontmatter field that holds a note's stable id.
+pub const FRONTMATTER_ID: &str = "id";
+
+/// The frontmatter field that holds a note's title.
+pub const FRONTMATTER_TITLE: &str = "title";
+
+/// The frontmatter field that attaches a note to one or more maps.
+pub const FRONTMATTER_MAPS: &str = "maps";
+
+/// The frontmatter field that attaches a note to one or more characters.
+pub const FRONTMATTER_CHARACTERS: &str = "characters";
+
+/// The prefix that makes a wikilink a map reference.
+pub const MAP_PREFIX: &str = "map:";
+
+/// The prefix that makes a wikilink a character reference.
+pub const CHARACTER_PREFIX: &str = "character:";
+
+/// A note error: an unreadable file, malformed frontmatter, or a bad id.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NoteError {
+    #[error("could not read {path}: {reason}")]
+    Read { path: PathBuf, reason: String },
+    #[error("could not write {path}: {reason}")]
+    Write { path: PathBuf, reason: String },
+    #[error("{path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: NoteParseError,
+    },
+    #[error("two notes claim the same id {id}: {first} and {second}")]
+    DuplicateId {
+        id: Uuid,
+        first: PathBuf,
+        second: PathBuf,
+    },
+}
+
+/// A note file that could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NoteParseError {
+    #[error("the frontmatter is not valid YAML: {0}")]
+    Frontmatter(String),
+    #[error("the frontmatter must be a YAML mapping")]
+    FrontmatterNotMapping,
+    #[error("the note id is not a UUID: {0}")]
+    InvalidId(String),
+    #[error("the Markdown could not be parsed: {0}")]
+    Markdown(String),
+}
+
+/// The YAML frontmatter of a note.
+///
+/// The fields are kept as a YAML mapping, not a struct, so a field this
+/// crate does not know survives a read and a write. A note read and written
+/// without changing a known field is emitted with its original frontmatter
+/// block, which also keeps comments and layout; once a known field changes,
+/// the mapping is serialised again and comments are lost, but every field —
+/// known or unknown — is still there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteFrontmatter {
+    fields: Mapping,
+    raw: Option<String>,
+    dirty: bool,
+}
+
+impl NoteFrontmatter {
+    /// Frontmatter with no fields.
+    pub fn empty() -> Self {
+        Self {
+            fields: Mapping::new(),
+            raw: None,
+            dirty: false,
+        }
+    }
+
+    /// Every field, in file order.
+    pub fn fields(&self) -> &Mapping {
+        &self.fields
+    }
+
+    /// One field by name.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.fields.get(key)
+    }
+
+    /// Set a field. This marks the block as changed, so the next write
+    /// serialises the mapping instead of reusing the original text.
+    pub fn set(&mut self, key: impl Into<String>, value: Value) {
+        self.fields.insert(Value::String(key.into()), value);
+        self.dirty = true;
+    }
+
+    /// Remove a field, returning its value.
+    pub fn remove(&mut self, key: &str) -> Option<Value> {
+        let removed = self.fields.remove(key);
+        if removed.is_some() {
+            self.dirty = true;
+        }
+        removed
+    }
+
+    /// The note id, when the field is present and valid.
+    pub fn id(&self) -> Option<Uuid> {
+        self.fields
+            .get(FRONTMATTER_ID)
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+    }
+
+    /// The note title, when the field is present and a string.
+    pub fn title(&self) -> Option<&str> {
+        self.fields.get(FRONTMATTER_TITLE).and_then(Value::as_str)
+    }
+
+    /// The map paths this note is attached to.
+    ///
+    /// Accepts `maps: maps/Keep.png`, `maps: [maps/Keep.png]`, and the older
+    /// singular `map:` spelling. Values that are not strings are ignored
+    /// here and reported by the index when they cannot resolve.
+    pub fn maps(&self) -> Vec<String> {
+        self.string_list(&[FRONTMATTER_MAPS, "map"])
+    }
+
+    /// The character names or ids this note is attached to.
+    ///
+    /// Accepts a single string, a list, and the singular `character:`
+    /// spelling.
+    pub fn characters(&self) -> Vec<String> {
+        self.string_list(&[FRONTMATTER_CHARACTERS, "character"])
+    }
+
+    /// The note's tags, when it has a `tags` field.
+    pub fn tags(&self) -> Vec<String> {
+        self.string_list(&["tags"])
+    }
+
+    fn string_list(&self, keys: &[&str]) -> Vec<String> {
+        let mut values = Vec::new();
+        for key in keys {
+            let Some(value) = self.fields.get(*key) else {
+                continue;
+            };
+            match value {
+                Value::String(text) => values.push(text.clone()),
+                Value::Number(number) => values.push(number.to_string()),
+                Value::Sequence(sequence) => {
+                    for item in sequence {
+                        match item {
+                            Value::String(text) => values.push(text.clone()),
+                            Value::Number(number) => values.push(number.to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        values
+    }
+
+    /// The block as it should be written, or `None` when there is nothing to
+    /// write.
+    fn render(&self) -> Option<String> {
+        if !self.dirty {
+            if let Some(raw) = &self.raw {
+                return Some(terminated(raw));
+            }
+        }
+        if self.fields.is_empty() {
+            return None;
+        }
+        let body = serde_yaml::to_string(&self.fields).ok()?;
+        Some(terminated(&body))
+    }
+}
+
+fn terminated(value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let mut value = value.to_string();
+    if !value.ends_with('\n') {
+        value.push('\n');
+    }
+    value
+}
+
+/// A note: a stable id, a title, a Markdown body and its frontmatter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    /// The stable id. Read from `id:` or derived from the note's path.
+    pub id: Uuid,
+    /// The effective title: `title:`, then the first heading, then the file
+    /// stem.
+    pub title: String,
+    /// The Markdown body, without the frontmatter block.
+    pub body: String,
+    /// The frontmatter, with unknown fields intact.
+    pub frontmatter: NoteFrontmatter,
+    original_id: Uuid,
+    original_title: String,
+    original_had_id: bool,
+}
+
+impl Note {
+    /// A new note with a fresh id, a title and a body.
+    pub fn new(title: impl Into<String>, body: impl Into<String>) -> Self {
+        let title = title.into();
+        let id = Uuid::new_v4();
+        let mut frontmatter = NoteFrontmatter::empty();
+        frontmatter.set(FRONTMATTER_ID, Value::String(id.to_string()));
+        frontmatter.set(FRONTMATTER_TITLE, Value::String(title.clone()));
+        // The two fields above are what a new note is made of; the block is
+        // not "dirty" in the sense of replacing an existing file.
+        frontmatter.dirty = false;
+        Self {
+            id,
+            title: title.clone(),
+            body: body.into(),
+            frontmatter,
+            original_id: id,
+            original_title: title,
+            original_had_id: true,
+        }
+    }
+
+    /// Parse a Markdown file.
+    ///
+    /// `fallback_id` is used when the frontmatter has no id, and
+    /// `fallback_title` when neither the frontmatter nor a heading supplies
+    /// one. A note read this way is written back with its original
+    /// frontmatter unless a known field changed.
+    pub fn parse(
+        markdown: &str,
+        fallback_id: Uuid,
+        fallback_title: &str,
+    ) -> Result<Self, NoteParseError> {
+        let (yaml, body) = split_frontmatter(markdown);
+        let mut frontmatter = NoteFrontmatter::empty();
+        if let Some(yaml) = yaml {
+            let value: Value = serde_yaml::from_str(yaml)
+                .map_err(|error| NoteParseError::Frontmatter(error.to_string()))?;
+            frontmatter.fields = match value {
+                Value::Mapping(mapping) => mapping,
+                Value::Null => Mapping::new(),
+                _ => return Err(NoteParseError::FrontmatterNotMapping),
+            };
+            frontmatter.raw = Some(yaml.to_string());
+        }
+
+        let id = match frontmatter.get(FRONTMATTER_ID) {
+            Some(Value::String(value)) => {
+                Uuid::parse_str(value).map_err(|_| NoteParseError::InvalidId(value.clone()))?
+            }
+            Some(_) => {
+                return Err(NoteParseError::InvalidId(
+                    frontmatter
+                        .get(FRONTMATTER_ID)
+                        .map(|value| format!("{value:?}"))
+                        .unwrap_or_default(),
+                ));
+            }
+            None => fallback_id,
+        };
+        let original_had_id = frontmatter.id().is_some();
+        let headings = analyze_body(body)?.headings;
+        let title = frontmatter
+            .title()
+            .map(str::to_string)
+            .or_else(|| headings.first().map(|heading| heading.text.clone()))
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| fallback_title.to_string());
+
+        Ok(Self {
+            id,
+            title: title.clone(),
+            body: body.to_string(),
+            frontmatter,
+            original_id: id,
+            original_title: title,
+            original_had_id,
+        })
+    }
+
+    /// Give the note a different id.
+    ///
+    /// This is what the vault importer uses to pin a note whose file has no
+    /// id: the next write puts it in the frontmatter.
+    pub fn assign_id(&mut self, id: Uuid) {
+        self.id = id;
+    }
+
+    /// Whether the note's frontmatter had an id when it was read.
+    pub fn had_frontmatter_id(&self) -> bool {
+        self.original_had_id
+    }
+
+    /// The note as a Markdown file: frontmatter, then the body.
+    pub fn to_markdown(&self) -> String {
+        let mut frontmatter = self.frontmatter.clone();
+        if frontmatter.id() != Some(self.id)
+            && (self.original_had_id || self.id != self.original_id)
+        {
+            frontmatter.set(FRONTMATTER_ID, Value::String(self.id.to_string()));
+        }
+        if frontmatter.title() != Some(self.title.as_str()) && self.title != self.original_title {
+            frontmatter.set(FRONTMATTER_TITLE, Value::String(self.title.clone()));
+        }
+        match frontmatter.render() {
+            Some(yaml) => format!("---\n{yaml}---\n{}", self.body),
+            None => self.body.clone(),
+        }
+    }
+
+    /// The headings in the body, in document order.
+    pub fn headings(&self) -> Result<Vec<Heading>, NoteParseError> {
+        Ok(analyze_body(&self.body)?.headings)
+    }
+}
+
+/// A heading, and the slug a table of contents links to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heading {
+    /// The heading rank, 1 to 6.
+    pub depth: u8,
+    /// The heading's text without Markdown marks.
+    pub text: String,
+    /// GitHub-style anchor: lower case, words joined by hyphens.
+    pub slug: String,
+    /// 1-indexed line in the body, when the parser reports one.
+    pub line: Option<usize>,
+}
+
+/// What kind of thing a note references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    /// A note, by wikilink or a relative `.md` link.
+    Note,
+    /// A map, through the reserved `map:` namespace.
+    Map,
+    /// A character, through the reserved `character:` namespace.
+    Character,
+    /// A file under `notes/` that is not a note.
+    Attachment,
+    /// An absolute URL or a mailto link. It is not something the campaign
+    /// can resolve, and it is not an error.
+    External,
+}
+
+/// Where a reference was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkOrigin {
+    /// The note's body.
+    Body,
+    /// The note's frontmatter (`maps:` or `characters:`).
+    Frontmatter,
+}
+
+/// What a reference resolved to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResolvedLink {
+    Note { id: Uuid },
+    Map { path: PathBuf },
+    Character { id: Uuid, name: String },
+    Attachment { path: PathBuf },
+    External,
+}
+
+/// One reference written in a note.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutgoingLink {
+    pub kind: LinkKind,
+    /// The target as written, without an alias or heading.
+    pub target: String,
+    pub alias: Option<String>,
+    pub heading: Option<String>,
+    /// Whether this is an embed (`![[...]]` or `![](...)`).
+    pub embed: bool,
+    /// 1-indexed line in the body.
+    pub line: Option<usize>,
+    /// What it resolved to; `None` when it did not.
+    pub resolved: Option<ResolvedLink>,
+    /// Why it did not resolve, or a problem with the resolved target (a
+    /// heading that no longer exists, for example).
+    pub problem: Option<String>,
+}
+
+impl OutgoingLink {
+    /// Whether the link found its target and has no problem.
+    pub fn is_resolved(&self) -> bool {
+        self.resolved.is_some() && self.problem.is_none()
+    }
+}
+
+/// A reference that did not resolve.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnresolvedLink {
+    /// The note that contains the reference.
+    pub note: Uuid,
+    pub origin: LinkOrigin,
+    pub kind: LinkKind,
+    pub target: String,
+    pub reason: String,
+    pub line: Option<usize>,
+}
+
+/// One note in an index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteEntry {
+    pub note: Note,
+    /// The absolute path on disk.
+    pub path: PathBuf,
+    /// The path under `notes/`, with `/` separators.
+    pub relative_path: String,
+    pub headings: Vec<Heading>,
+    pub links: Vec<OutgoingLink>,
+    /// Notes that link here, by id, sorted.
+    pub backlinks: Vec<Uuid>,
+    /// Campaign-relative map paths this note is attached to.
+    pub maps: Vec<String>,
+    /// Character ids this note is attached to.
+    pub characters: Vec<Uuid>,
+}
+
+impl NoteEntry {
+    /// The note's table of contents: its headings in document order.
+    pub fn table_of_contents(&self) -> &[Heading] {
+        &self.headings
+    }
+}
+
+/// The result of reading every note in a campaign.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteIndex {
+    pub campaign: PathBuf,
+    pub notes_dir: PathBuf,
+    /// Notes, sorted by path.
+    pub notes: Vec<NoteEntry>,
+    /// References that did not resolve, including frontmatter attachments.
+    pub unresolved: Vec<UnresolvedLink>,
+    /// Notes that could not be read or parsed. One bad file does not stop
+    /// the rest.
+    pub errors: Vec<NoteError>,
+    /// Every non-note file under `notes/`, campaign-relative.
+    pub attachments: Vec<String>,
+}
+
+impl NoteIndex {
+    /// A note by id.
+    pub fn note(&self, id: Uuid) -> Option<&NoteEntry> {
+        self.notes.iter().find(|entry| entry.note.id == id)
+    }
+
+    /// Notes whose title matches, case-insensitively.
+    pub fn by_title(&self, title: &str) -> Vec<&NoteEntry> {
+        self.notes
+            .iter()
+            .filter(|entry| entry.note.title.eq_ignore_ascii_case(title))
+            .collect()
+    }
+
+    /// The notes that link to `id`.
+    pub fn backlinks_of(&self, id: Uuid) -> Vec<&NoteEntry> {
+        let Some(entry) = self.note(id) else {
+            return Vec::new();
+        };
+        entry
+            .backlinks
+            .iter()
+            .filter_map(|source| self.note(*source))
+            .collect()
+    }
+
+    /// A note's outgoing links.
+    pub fn outgoing(&self, id: Uuid) -> Option<&[OutgoingLink]> {
+        self.note(id).map(|entry| entry.links.as_slice())
+    }
+
+    /// Every note attached to `map`.
+    ///
+    /// `map` may be a campaign-relative path (`maps/Keep.png`), a file name
+    /// (`Keep.png`) or a map name (`Keep`).
+    pub fn notes_for_map(&self, map: &str) -> Vec<&NoteEntry> {
+        self.notes
+            .iter()
+            .filter(|entry| {
+                entry
+                    .maps
+                    .iter()
+                    .any(|stored| map_query_matches(stored, map))
+            })
+            .collect()
+    }
+
+    /// Every note attached to `character`, by name or by id.
+    pub fn notes_for_character(&self, character: &str) -> Vec<&NoteEntry> {
+        let wanted_id = Uuid::parse_str(character).ok();
+        self.notes
+            .iter()
+            .filter(|entry| {
+                entry.characters.iter().any(|id| Some(*id) == wanted_id)
+                    || entry
+                        .note
+                        .frontmatter
+                        .characters()
+                        .iter()
+                        .any(|raw| raw.eq_ignore_ascii_case(character))
+            })
+            .collect()
+    }
+
+    /// Whether anything in the index did not resolve.
+    pub fn has_unresolved(&self) -> bool {
+        !self.unresolved.is_empty()
+    }
+}
+
+/// A campaign's notes, and the operations an editor and the vault importer
+/// need.
+#[derive(Debug, Clone)]
+pub struct NoteStore {
+    campaign: PathBuf,
+    notes_dir: PathBuf,
+    maps_dir: PathBuf,
+}
+
+impl NoteStore {
+    /// The store for a campaign directory.
+    ///
+    /// Maps are looked for under `maps/` when it exists, and at the
+    /// campaign's own level otherwise, so a loose folder of maps works too.
+    pub fn new(campaign: impl Into<PathBuf>) -> Self {
+        let campaign = campaign.into();
+        let maps_dir = if campaign.join("maps").is_dir() {
+            campaign.join("maps")
+        } else {
+            campaign.clone()
+        };
+        Self {
+            notes_dir: campaign.join(NOTES_DIR),
+            campaign,
+            maps_dir,
+        }
+    }
+
+    /// The store for a campaign found by the library.
+    pub fn from_campaign(campaign: &Campaign) -> Self {
+        Self {
+            campaign: campaign.path.clone(),
+            notes_dir: campaign.path.join(NOTES_DIR),
+            maps_dir: campaign.maps_dir.clone(),
+        }
+    }
+
+    pub fn campaign_root(&self) -> &Path {
+        &self.campaign
+    }
+
+    pub fn notes_dir(&self) -> &Path {
+        &self.notes_dir
+    }
+
+    pub fn maps_dir(&self) -> &Path {
+        &self.maps_dir
+    }
+
+    /// Read and resolve every note.
+    pub fn index(&self) -> NoteIndex {
+        build_index(&self.campaign, &self.notes_dir, &self.maps_dir)
+    }
+
+    /// Read one note by its path under `notes/`.
+    pub fn load(&self, relative_path: &str) -> Result<LoadedNote, NoteError> {
+        let relative_path = checked_relative(relative_path).map_err(|reason| NoteError::Read {
+            path: self.notes_dir.join(relative_path),
+            reason,
+        })?;
+        let path = self.notes_dir.join(&relative_path);
+        let source = std::fs::read_to_string(&path).map_err(|error| NoteError::Read {
+            path: path.clone(),
+            reason: error.to_string(),
+        })?;
+        let fallback_id = note_id_for_path(&relative_path);
+        let fallback_title = title_from_path(&path);
+        let note = Note::parse(&source, fallback_id, &fallback_title).map_err(|source| {
+            NoteError::Parse {
+                path: path.clone(),
+                source,
+            }
+        })?;
+        Ok(LoadedNote {
+            note,
+            path,
+            relative_path,
+        })
+    }
+
+    /// Write a note to `relative_path`, creating the directory if needed.
+    ///
+    /// The write goes to a temporary file beside the destination and is
+    /// renamed into place, so a crash cannot leave a half-written note.
+    pub fn save(&self, relative_path: &str, note: &Note) -> Result<PathBuf, NoteError> {
+        let relative_path = checked_relative(relative_path).map_err(|reason| NoteError::Write {
+            path: self.notes_dir.join(relative_path),
+            reason,
+        })?;
+        let path = self.notes_dir.join(&relative_path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| NoteError::Write {
+                path: path.clone(),
+                reason: error.to_string(),
+            })?;
+        }
+        atomic_write(&path, note.to_markdown().as_bytes()).map_err(|error| NoteError::Write {
+            path: path.clone(),
+            reason: error.to_string(),
+        })?;
+        Ok(path)
+    }
+
+    /// Create a note with a fresh id and a free file name.
+    pub fn create(&self, title: &str, body: &str) -> Result<LoadedNote, NoteError> {
+        let title = title.trim();
+        let title = if title.is_empty() { "Untitled" } else { title };
+        let note = Note::new(title, body);
+        let relative_path = self.free_note_path(title);
+        let path = self.save(&relative_path, &note)?;
+        Ok(LoadedNote {
+            note,
+            path,
+            relative_path,
+        })
+    }
+
+    /// A free `<slug>.md` name under `notes/`, without creating anything.
+    pub fn free_note_path(&self, title: &str) -> String {
+        let slug = slug_for_file_name(title);
+        let mut candidate = format!("{slug}.md");
+        let mut number = 2_u64;
+        while self.notes_dir.join(&candidate).exists() {
+            candidate = format!("{slug} ({number}).md");
+            number += 1;
+        }
+        candidate
+    }
+}
+
+/// A note that was read from a known path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedNote {
+    pub note: Note,
+    pub path: PathBuf,
+    pub relative_path: String,
+}
+
+/// The id a note gets when its frontmatter has none.
+///
+/// It is a UUIDv5 of the path under `notes/`, so it does not change between
+/// scans and survives a copy of the campaign. Rename the file and the
+/// derived id changes; pin it with `id:` in the frontmatter when that
+/// matters.
+pub fn note_id_for_path(relative_path: &str) -> Uuid {
+    let namespace = Uuid::new_v5(&Uuid::NAMESPACE_URL, b"planeweaver/note");
+    let key = relative_path.replace('\\', "/");
+    Uuid::new_v5(&namespace, key.as_bytes())
+}
+
+/// The title a note gets when neither frontmatter nor a heading supplies
+/// one.
+pub fn title_from_path(path: &Path) -> String {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Untitled".to_string())
+}
+
+/// A GitHub-style heading slug.
+pub fn slugify(text: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+    for character in text.chars() {
+        if character.is_alphanumeric() {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_dash = false;
+            slug.extend(character.to_lowercase());
+        } else if character.is_whitespace() || character == '-' || character == '_' {
+            pending_dash = true;
+        }
+    }
+    slug
+}
+
+/// The raw attachment targets a note body mentions.
+///
+/// This is what the vault importer uses to decide which non-Markdown files
+/// a vault actually needs. It returns targets, not resolved paths: the
+/// importer resolves them against the vault it is reading.
+pub fn attachment_targets(body: &str) -> Vec<String> {
+    let analysis = match analyze_body(body) {
+        Ok(analysis) => analysis,
+        Err(_) => return Vec::new(),
+    };
+    let mut targets = Vec::new();
+    for reference in analysis.references {
+        match reference {
+            RawReference::Wiki { target, .. } => {
+                if target.is_empty()
+                    || target.starts_with(MAP_PREFIX)
+                    || target.starts_with(CHARACTER_PREFIX)
+                    || is_markdown_target(&target)
+                    || !has_attachment_extension(&target)
+                {
+                    continue;
+                }
+                targets.push(target);
+            }
+            RawReference::Link { url, .. } => {
+                if is_external_url(&url) || url.starts_with('#') || url.is_empty() {
+                    continue;
+                }
+                let path = url.split('#').next().unwrap_or_default();
+                if is_markdown_target(path) || !has_attachment_extension(path) {
+                    continue;
+                }
+                targets.push(percent_decode(path));
+            }
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct BodyAnalysis {
+    headings: Vec<Heading>,
+    references: Vec<RawReference>,
+}
+
+#[derive(Debug)]
+enum RawReference {
+    Wiki {
+        target: String,
+        alias: Option<String>,
+        heading: Option<String>,
+        embed: bool,
+        line: Option<usize>,
+    },
+    Link {
+        url: String,
+        embed: bool,
+        line: Option<usize>,
+    },
+}
+
+fn analyze_body(body: &str) -> Result<BodyAnalysis, NoteParseError> {
+    let root = markdown::to_mdast(body, &ParseOptions::gfm())
+        .map_err(|error| NoteParseError::Markdown(error.to_string()))?;
+
+    let mut definitions: HashMap<String, String> = HashMap::new();
+    walk(&root, &mut |node| {
+        if let Node::Definition(definition) = node {
+            definitions.insert(definition.identifier.clone(), definition.url.clone());
+        }
+    });
+
+    let mut headings = Vec::new();
+    let mut references = Vec::new();
+    walk(&root, &mut |node| match node {
+        Node::Heading(heading) => {
+            let text: String = heading
+                .children
+                .iter()
+                .map(|child| child.to_string())
+                .collect();
+            if !text.trim().is_empty() {
+                headings.push(Heading {
+                    depth: heading.depth,
+                    text: text.clone(),
+                    slug: slugify(&text),
+                    line: heading
+                        .position
+                        .as_ref()
+                        .map(|position| position.start.line),
+                });
+            }
+        }
+        Node::Link(link) => references.push(raw_link(
+            link.url.clone(),
+            false,
+            link.position.as_ref().map(|position| position.start.line),
+        )),
+        Node::Image(image) => references.push(raw_link(
+            image.url.clone(),
+            true,
+            image.position.as_ref().map(|position| position.start.line),
+        )),
+        Node::LinkReference(link) => {
+            if let Some(url) = definitions.get(&link.identifier) {
+                references.push(raw_link(
+                    url.clone(),
+                    false,
+                    link.position.as_ref().map(|position| position.start.line),
+                ));
+            }
+        }
+        Node::ImageReference(image) => {
+            if let Some(url) = definitions.get(&image.identifier) {
+                references.push(raw_link(
+                    url.clone(),
+                    true,
+                    image.position.as_ref().map(|position| position.start.line),
+                ));
+            }
+        }
+        Node::Text(text) => {
+            let line = text.position.as_ref().map(|position| position.start.line);
+            for wikilink in scan_wikilinks(&text.value) {
+                references.push(RawReference::Wiki {
+                    target: wikilink.target,
+                    alias: wikilink.alias,
+                    heading: wikilink.heading,
+                    embed: wikilink.embed,
+                    line,
+                });
+            }
+        }
+        _ => {}
+    });
+
+    Ok(BodyAnalysis {
+        headings,
+        references,
+    })
+}
+
+fn raw_link(url: String, embed: bool, line: Option<usize>) -> RawReference {
+    RawReference::Link { url, embed, line }
+}
+
+fn walk(node: &Node, visit: &mut impl FnMut(&Node)) {
+    visit(node);
+    if let Some(children) = node.children() {
+        for child in children {
+            walk(child, visit);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct WikiLink {
+    target: String,
+    alias: Option<String>,
+    heading: Option<String>,
+    embed: bool,
+}
+
+/// Find Obsidian wikilinks in a run of text.
+fn scan_wikilinks(text: &str) -> Vec<WikiLink> {
+    let bytes = text.as_bytes();
+    let mut links = Vec::new();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] != b'[' || bytes[index + 1] != b'[' || is_escaped(bytes, index) {
+            index += 1;
+            continue;
+        }
+        let embed = index > 0 && bytes[index - 1] == b'!' && !is_escaped(bytes, index - 1);
+        let start = index + 2;
+        let Some(relative_end) = text[start..].find("]]") else {
+            break;
+        };
+        let end = start + relative_end;
+        let inner = &text[start..end];
+        index = end + 2;
+        if inner.contains(['\n', '[', ']']) {
+            continue;
+        }
+        let (target, alias) = match inner.split_once('|') {
+            Some((target, alias)) => (target.trim(), Some(alias.trim().to_string())),
+            None => (inner.trim(), None),
+        };
+        let (target, heading) = match target.split_once('#') {
+            Some((target, heading)) => (target.trim(), Some(heading.trim().to_string())),
+            None => (target, None),
+        };
+        links.push(WikiLink {
+            target: target.to_string(),
+            alias: alias.filter(|alias| !alias.is_empty()),
+            heading: heading.filter(|heading| !heading.is_empty()),
+            embed,
+        });
+    }
+    links
+}
+
+fn is_escaped(bytes: &[u8], index: usize) -> bool {
+    let mut backslashes = 0;
+    let mut position = index;
+    while position > 0 && bytes[position - 1] == b'\\' {
+        backslashes += 1;
+        position -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+/// Split a Markdown file into its YAML block and its body.
+fn split_frontmatter(markdown: &str) -> (Option<&str>, &str) {
+    let source = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    let opening_len = if source.starts_with("---\r\n") {
+        5
+    } else if source.starts_with("---\n") {
+        4
+    } else if source == "---" {
+        return (Some(""), "");
+    } else {
+        return (None, source);
+    };
+
+    let mut offset = opening_len;
+    for line in source[opening_len..].split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        if text == "---" || text == "..." {
+            let yaml = &source[opening_len..offset];
+            let body = &source[offset + line.len()..];
+            return (Some(yaml), body);
+        }
+        offset += line.len();
+    }
+    // An opening fence with no closing one is not frontmatter; treat the
+    // whole file as a body so a person's note is not swallowed.
+    (None, source)
+}
+
+// ---------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------
+
+struct ParsedNote {
+    note: Note,
+    path: PathBuf,
+    relative_path: String,
+    headings: Vec<Heading>,
+    references: Vec<RawReference>,
+}
+
+#[derive(Debug, Clone)]
+struct MapFile {
+    relative: String,
+    file_name: String,
+    stem: String,
+}
+
+fn build_index(campaign: &Path, notes_dir: &Path, maps_dir: &Path) -> NoteIndex {
+    let mut index = NoteIndex {
+        campaign: campaign.to_path_buf(),
+        notes_dir: notes_dir.to_path_buf(),
+        notes: Vec::new(),
+        unresolved: Vec::new(),
+        errors: Vec::new(),
+        attachments: Vec::new(),
+    };
+    let mut note_files = Vec::new();
+    let mut attachments = Vec::new();
+    collect_files(
+        notes_dir,
+        notes_dir,
+        &mut note_files,
+        &mut attachments,
+        &mut index.errors,
+    );
+    note_files.sort();
+    attachments.sort();
+
+    let mut parsed = Vec::new();
+    let mut seen_ids: HashMap<Uuid, PathBuf> = HashMap::new();
+    for (relative_path, path) in note_files {
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(error) => {
+                index.errors.push(NoteError::Read {
+                    path: path.clone(),
+                    reason: error.to_string(),
+                });
+                continue;
+            }
+        };
+        let fallback_id = note_id_for_path(&relative_path);
+        let fallback_title = title_from_path(&path);
+        let note = match Note::parse(&source, fallback_id, &fallback_title) {
+            Ok(note) => note,
+            Err(source) => {
+                index.errors.push(NoteError::Parse {
+                    path: path.clone(),
+                    source,
+                });
+                continue;
+            }
+        };
+        if let Some(first) = seen_ids.get(&note.id) {
+            index.errors.push(NoteError::DuplicateId {
+                id: note.id,
+                first: first.clone(),
+                second: path.clone(),
+            });
+            continue;
+        }
+        seen_ids.insert(note.id, path.clone());
+        let analysis = match analyze_body(&note.body) {
+            Ok(analysis) => analysis,
+            Err(source) => {
+                index.errors.push(NoteError::Parse {
+                    path: path.clone(),
+                    source,
+                });
+                continue;
+            }
+        };
+        parsed.push(ParsedNote {
+            note,
+            path,
+            relative_path,
+            headings: analysis.headings,
+            references: analysis.references,
+        });
+    }
+
+    let mut by_path: HashMap<String, Uuid> = HashMap::new();
+    let mut by_title: HashMap<String, Vec<Uuid>> = HashMap::new();
+    let mut by_stem: HashMap<String, Vec<Uuid>> = HashMap::new();
+    for note in &parsed {
+        by_path.insert(note_key(&note.relative_path), note.note.id);
+        by_title
+            .entry(note.note.title.to_lowercase())
+            .or_default()
+            .push(note.note.id);
+        by_stem
+            .entry(
+                Path::new(&note.relative_path)
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_lowercase())
+                    .unwrap_or_default(),
+            )
+            .or_default()
+            .push(note.note.id);
+    }
+
+    let maps = read_maps(maps_dir, campaign);
+    let characters = CharacterStore::new(campaign).scan();
+    let characters = characters.characters;
+
+    let mut entries: Vec<NoteEntry> = Vec::new();
+    for parsed_note in &parsed {
+        let mut links = Vec::new();
+        let mut maps_attached = Vec::new();
+        let mut characters_attached = Vec::new();
+
+        for raw in &parsed_note.references {
+            let link = resolve_reference(
+                raw,
+                parsed_note,
+                campaign,
+                notes_dir,
+                &maps,
+                &characters,
+                &by_path,
+                &by_title,
+                &by_stem,
+                &parsed,
+            );
+            links.push(link);
+        }
+
+        for target in parsed_note.note.frontmatter.maps() {
+            match resolve_map(&target, campaign, &maps) {
+                Ok(path) => maps_attached.push(path_to_posix(&path)),
+                Err(reason) => index.unresolved.push(UnresolvedLink {
+                    note: parsed_note.note.id,
+                    origin: LinkOrigin::Frontmatter,
+                    kind: LinkKind::Map,
+                    target,
+                    reason,
+                    line: None,
+                }),
+            }
+        }
+        for target in parsed_note.note.frontmatter.characters() {
+            match resolve_character(&target, &characters) {
+                Ok(character) => characters_attached.push(character.id),
+                Err(reason) => index.unresolved.push(UnresolvedLink {
+                    note: parsed_note.note.id,
+                    origin: LinkOrigin::Frontmatter,
+                    kind: LinkKind::Character,
+                    target,
+                    reason,
+                    line: None,
+                }),
+            }
+        }
+
+        for link in &links {
+            if !link.is_resolved() {
+                index.unresolved.push(UnresolvedLink {
+                    note: parsed_note.note.id,
+                    origin: LinkOrigin::Body,
+                    kind: link.kind,
+                    target: link.target.clone(),
+                    reason: link
+                        .problem
+                        .clone()
+                        .unwrap_or_else(|| "does not resolve".to_string()),
+                    line: link.line,
+                });
+            }
+        }
+
+        entries.push(NoteEntry {
+            note: parsed_note.note.clone(),
+            path: parsed_note.path.clone(),
+            relative_path: parsed_note.relative_path.clone(),
+            headings: parsed_note.headings.clone(),
+            links,
+            backlinks: Vec::new(),
+            maps: maps_attached,
+            characters: characters_attached,
+        });
+    }
+
+    let mut backlinks: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for entry in &entries {
+        for link in &entry.links {
+            if let Some(ResolvedLink::Note { id }) = &link.resolved {
+                let sources = backlinks.entry(*id).or_default();
+                if !sources.contains(&entry.note.id) {
+                    sources.push(entry.note.id);
+                }
+            }
+        }
+    }
+    for entry in &mut entries {
+        entry.backlinks = backlinks.remove(&entry.note.id).unwrap_or_default();
+        entry.backlinks.sort();
+    }
+
+    entries.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    index.notes = entries;
+    index.attachments = attachments
+        .iter()
+        .map(|(relative, _)| format!("{NOTES_DIR}/{relative}"))
+        .collect();
+    index
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_reference(
+    raw: &RawReference,
+    current: &ParsedNote,
+    campaign: &Path,
+    notes_dir: &Path,
+    maps: &[MapFile],
+    characters: &[crate::characters::CharacterEntry],
+    by_path: &HashMap<String, Uuid>,
+    by_title: &HashMap<String, Vec<Uuid>>,
+    by_stem: &HashMap<String, Vec<Uuid>>,
+    parsed: &[ParsedNote],
+) -> OutgoingLink {
+    match raw {
+        RawReference::Wiki {
+            target,
+            alias,
+            heading,
+            embed,
+            line,
+        } => {
+            let mut link = OutgoingLink {
+                kind: LinkKind::Note,
+                target: target.clone(),
+                alias: alias.clone(),
+                heading: heading.clone(),
+                embed: *embed,
+                line: *line,
+                resolved: None,
+                problem: None,
+            };
+            if let Some(rest) = target.strip_prefix(MAP_PREFIX) {
+                link.kind = LinkKind::Map;
+                link.target = rest.trim().to_string();
+                match resolve_map(rest.trim(), campaign, maps) {
+                    Ok(path) => link.resolved = Some(ResolvedLink::Map { path }),
+                    Err(reason) => link.problem = Some(reason),
+                }
+                return link;
+            }
+            if let Some(rest) = target.strip_prefix(CHARACTER_PREFIX) {
+                link.kind = LinkKind::Character;
+                link.target = rest.trim().to_string();
+                match resolve_character(rest.trim(), characters) {
+                    Ok(character) => {
+                        link.resolved = Some(ResolvedLink::Character {
+                            id: character.id,
+                            name: character.name.clone(),
+                        })
+                    }
+                    Err(reason) => link.problem = Some(reason),
+                }
+                return link;
+            }
+
+            if target.is_empty() {
+                if heading.is_some() {
+                    link.resolved = Some(ResolvedLink::Note {
+                        id: current.note.id,
+                    });
+                } else {
+                    link.problem = Some("the link has no target".to_string());
+                }
+            } else {
+                match resolve_wiki_note(target, by_path, by_title, by_stem) {
+                    Some(id) => {
+                        link.resolved = Some(ResolvedLink::Note { id });
+                        if let Some(heading) = heading {
+                            if let Some(problem) = heading_problem(id, heading, parsed) {
+                                link.problem = Some(problem);
+                            }
+                        }
+                    }
+                    None => match resolve_attachment(
+                        target,
+                        Some(&current.relative_path),
+                        campaign,
+                        notes_dir,
+                    ) {
+                        Ok(path) => {
+                            link.kind = LinkKind::Attachment;
+                            link.resolved = Some(ResolvedLink::Attachment { path });
+                        }
+                        Err(reason) => {
+                            link.problem =
+                                Some(format!("no note or attachment `{target}`: {reason}"));
+                        }
+                    },
+                }
+            }
+            link
+        }
+        RawReference::Link { url, embed, line } => {
+            let mut link = OutgoingLink {
+                kind: LinkKind::External,
+                target: url.clone(),
+                alias: None,
+                heading: None,
+                embed: *embed,
+                line: *line,
+                resolved: None,
+                problem: None,
+            };
+            if url.is_empty() {
+                link.problem = Some("the link has no target".to_string());
+                return link;
+            }
+            if let Some(heading) = url.strip_prefix('#') {
+                link.kind = LinkKind::Note;
+                link.target = String::new();
+                link.heading = Some(heading.to_string());
+                link.resolved = Some(ResolvedLink::Note {
+                    id: current.note.id,
+                });
+                if let Some(heading) = &link.heading {
+                    if let Some(problem) = heading_problem(current.note.id, heading, parsed) {
+                        link.problem = Some(problem);
+                    }
+                }
+                return link;
+            }
+            if is_external_url(url) {
+                link.resolved = Some(ResolvedLink::External);
+                return link;
+            }
+
+            let decoded = percent_decode(url);
+            let (path, heading) = match decoded.split_once('#') {
+                Some((path, heading)) => (path, Some(percent_decode(heading))),
+                None => (decoded.as_str(), None),
+            };
+            link.target = path.to_string();
+            link.heading = heading;
+            if is_markdown_target(path) {
+                link.kind = LinkKind::Note;
+                match resolve_markdown_note(path, &current.relative_path, by_path) {
+                    Some(id) => {
+                        link.resolved = Some(ResolvedLink::Note { id });
+                        if let Some(heading) = &link.heading {
+                            if let Some(problem) = heading_problem(id, heading, parsed) {
+                                link.problem = Some(problem);
+                            }
+                        }
+                    }
+                    None => {
+                        link.problem =
+                            Some(format!("no note at `{path}` under the notes directory"));
+                    }
+                }
+            } else if let Some(id) = resolve_markdown_note(path, &current.relative_path, by_path) {
+                link.kind = LinkKind::Note;
+                link.resolved = Some(ResolvedLink::Note { id });
+                if let Some(heading) = &link.heading {
+                    if let Some(problem) = heading_problem(id, heading, parsed) {
+                        link.problem = Some(problem);
+                    }
+                }
+            } else {
+                link.kind = LinkKind::Attachment;
+                match resolve_attachment(path, Some(&current.relative_path), campaign, notes_dir) {
+                    Ok(path) => link.resolved = Some(ResolvedLink::Attachment { path }),
+                    Err(reason) => link.problem = Some(reason),
+                }
+            }
+            link
+        }
+    }
+}
+
+fn heading_problem(target: Uuid, heading: &str, parsed: &[ParsedNote]) -> Option<String> {
+    let Some(note) = parsed.iter().find(|note| note.note.id == target) else {
+        return Some(format!("no note with id {target}"));
+    };
+    let wanted = heading.trim();
+    let wanted_slug = slugify(wanted);
+    if note.headings.iter().any(|candidate| {
+        candidate.text.eq_ignore_ascii_case(wanted) || candidate.slug == wanted_slug
+    }) {
+        return None;
+    }
+    Some(format!("no heading `{wanted}` in `{}`", note.relative_path))
+}
+
+fn resolve_wiki_note(
+    target: &str,
+    by_path: &HashMap<String, Uuid>,
+    by_title: &HashMap<String, Vec<Uuid>>,
+    by_stem: &HashMap<String, Vec<Uuid>>,
+) -> Option<Uuid> {
+    let target = target.trim();
+    let path_key = note_key(target);
+    if let Some(id) = by_path.get(&path_key) {
+        return Some(*id);
+    }
+    if let Some(ids) = by_title.get(&target.to_lowercase()) {
+        if ids.len() == 1 {
+            return Some(ids[0]);
+        }
+    }
+    if !target.contains('/') {
+        if let Some(ids) = by_stem.get(&target.to_lowercase()) {
+            if ids.len() == 1 {
+                return Some(ids[0]);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_markdown_note(
+    target: &str,
+    current_relative: &str,
+    by_path: &HashMap<String, Uuid>,
+) -> Option<Uuid> {
+    let relative = join_relative(current_relative, target)?;
+    by_path.get(&note_key(&relative)).copied()
+}
+
+fn resolve_attachment(
+    target: &str,
+    current_relative: Option<&str>,
+    campaign: &Path,
+    notes_dir: &Path,
+) -> Result<PathBuf, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("the attachment has no name".to_string());
+    }
+    let target = target.replace('\\', "/");
+    let relative = if let Some(rest) = target.strip_prefix('/') {
+        normalize_relative(rest)
+    } else {
+        match current_relative {
+            Some(current) => join_relative(current, &target),
+            None => normalize_relative(&target),
+        }
+    }
+    .ok_or_else(|| format!("`{target}` points outside the notes directory"))?;
+
+    let path = notes_dir.join(&relative);
+    if path.is_file() {
+        return Ok(campaign_relative(campaign, &path));
+    }
+
+    // An Obsidian embed often names only the file, not its folder. Look for
+    // a unique file with that name anywhere under notes/.
+    if !target.contains('/') {
+        let wanted = target.to_lowercase();
+        let mut matches = Vec::new();
+        collect_attachment_matches(notes_dir, &wanted, &mut matches);
+        matches.sort();
+        matches.dedup();
+        match matches.len() {
+            1 => return Ok(campaign_relative(campaign, &matches[0])),
+            0 => {}
+            _ => {
+                return Err(format!(
+                    "`{target}` is ambiguous: {} files have that name",
+                    matches.len()
+                ))
+            }
+        }
+    }
+    Err(format!(
+        "no attachment at `{target}` under the notes directory"
+    ))
+}
+
+fn collect_attachment_matches(directory: &Path, wanted: &str, matches: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            collect_attachment_matches(&path, wanted, matches);
+        } else if file_type.is_file()
+            && !is_markdown_file(&path)
+            && path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_lowercase() == wanted)
+                .unwrap_or(false)
+        {
+            matches.push(path);
+        }
+    }
+}
+
+fn resolve_map(target: &str, campaign: &Path, maps: &[MapFile]) -> Result<PathBuf, String> {
+    let target = target.trim().replace('\\', "/");
+    if target.is_empty() {
+        return Err("the map reference has no target".to_string());
+    }
+    let normalized = normalize_relative(&target)
+        .ok_or_else(|| format!("`{target}` points outside the campaign"))?;
+    let lower = normalized.to_lowercase();
+    if let Some(map) = maps.iter().find(|map| map.relative.to_lowercase() == lower) {
+        return Ok(PathBuf::from(&map.relative));
+    }
+    if let Some(map) = maps
+        .iter()
+        .find(|map| map.file_name.eq_ignore_ascii_case(&target))
+    {
+        return Ok(PathBuf::from(&map.relative));
+    }
+    let matches: Vec<&MapFile> = maps
+        .iter()
+        .filter(|map| map.stem.eq_ignore_ascii_case(&target))
+        .collect();
+    match matches.len() {
+        1 => Ok(PathBuf::from(&matches[0].relative)),
+        0 => Err(format!(
+            "no map `{target}` in {}",
+            campaign.join("maps").display()
+        )),
+        _ => Err(format!(
+            "`{target}` is ambiguous: {} maps have that name",
+            matches.len()
+        )),
+    }
+}
+
+fn resolve_character<'a>(
+    target: &str,
+    characters: &'a [crate::characters::CharacterEntry],
+) -> Result<&'a pw_core::character::Character, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("the character reference has no target".to_string());
+    }
+    if let Ok(id) = Uuid::parse_str(target) {
+        return characters
+            .iter()
+            .find(|entry| entry.character.id == id)
+            .map(|entry| &entry.character)
+            .ok_or_else(|| format!("no character with id {id}"));
+    }
+    let matches: Vec<_> = characters
+        .iter()
+        .filter(|entry| entry.character.name.eq_ignore_ascii_case(target))
+        .collect();
+    match matches.len() {
+        1 => Ok(&matches[0].character),
+        0 => Err(format!("no character named `{target}`")),
+        _ => Err(format!(
+            "`{target}` is ambiguous: {} characters have that name",
+            matches.len()
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem
+// ---------------------------------------------------------------------------
+
+fn collect_files(
+    root: &Path,
+    directory: &Path,
+    notes: &mut Vec<(String, PathBuf)>,
+    attachments: &mut Vec<(String, PathBuf)>,
+    errors: &mut Vec<NoteError>,
+) {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            errors.push(NoteError::Read {
+                path: directory.to_path_buf(),
+                reason: error.to_string(),
+            });
+            return;
+        }
+    };
+    let mut children: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect();
+    children.sort();
+    for path in children {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = std::fs::symlink_metadata(&path).map(|metadata| metadata.file_type())
+        else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            // A symlink can leave the campaign or form a loop; the note
+            // graph is the files the user actually has.
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_files(root, &path, notes, attachments, errors);
+        } else if file_type.is_file() {
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let relative = path_to_posix(relative);
+            if is_markdown_file(&path) {
+                notes.push((relative, path));
+            } else {
+                attachments.push((relative, path));
+            }
+        }
+    }
+}
+
+fn read_maps(maps_dir: &Path, campaign: &Path) -> Vec<MapFile> {
+    let Ok(entries) = std::fs::read_dir(maps_dir) else {
+        return Vec::new();
+    };
+    let mut maps: Vec<MapFile> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_image_path(path) && !is_legacy_fog_mask(path))
+        .filter_map(|path| {
+            let relative = campaign_relative(campaign, &path);
+            Some(MapFile {
+                relative: path_to_posix(&relative),
+                file_name: path.file_name()?.to_string_lossy().into_owned(),
+                stem: path.file_stem()?.to_string_lossy().into_owned(),
+            })
+        })
+        .collect();
+    maps.sort_by(|left, right| left.relative.cmp(&right.relative));
+    maps
+}
+
+fn is_legacy_fog_mask(path: &Path) -> bool {
+    path.file_name()
+        .map(|name| name == "fog.progress.png" || name == "fog.live.png")
+        .unwrap_or(false)
+}
+
+fn is_markdown_file(path: &Path) -> bool {
+    path.extension()
+        .map(|extension| {
+            extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+        })
+        .unwrap_or(false)
+}
+
+fn is_markdown_target(target: &str) -> bool {
+    let path = target.split('#').next().unwrap_or(target).to_lowercase();
+    path.ends_with(".md") || path.ends_with(".markdown")
+}
+
+/// Whether a reference target names a file with an extension, which is how a
+/// wiki target is told apart from a note title in the vault importer.
+fn has_attachment_extension(target: &str) -> bool {
+    Path::new(target)
+        .extension()
+        .map(|extension| !extension.is_empty())
+        .unwrap_or(false)
+}
+
+fn is_external_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("data:")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("//")
+}
+
+fn note_key(relative_path: &str) -> String {
+    let mut key = relative_path.replace('\\', "/").to_lowercase();
+    if let Some(stripped) = key.strip_suffix(".md") {
+        key = stripped.to_string();
+    } else if let Some(stripped) = key.strip_suffix(".markdown") {
+        key = stripped.to_string();
+    }
+    key
+}
+
+fn join_relative(current_relative: &str, target: &str) -> Option<String> {
+    let parent = current_relative
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or("");
+    let joined = if parent.is_empty() {
+        target.to_string()
+    } else {
+        format!("{parent}/{target}")
+    };
+    normalize_relative(&joined)
+}
+
+fn normalize_relative(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn checked_relative(path: &str) -> Result<String, String> {
+    let path = normalize_relative(path)
+        .ok_or_else(|| "the path leaves the notes directory".to_string())?;
+    if path.is_empty() {
+        return Err("the path is empty".to_string());
+    }
+    if Path::new(&path).components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err("the path is not relative to the notes directory".to_string());
+    }
+    Ok(path)
+}
+
+fn path_to_posix(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            Component::CurDir => None,
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn campaign_relative(campaign: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(campaign)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn map_query_matches(stored: &str, query: &str) -> bool {
+    let stored = stored.replace('\\', "/").to_lowercase();
+    let query = query.replace('\\', "/").to_lowercase();
+    if stored == query {
+        return true;
+    }
+    if stored.ends_with(&format!("/{query}")) {
+        return true;
+    }
+    let stored_name = Path::new(&stored)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let query_name = Path::new(&query)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if stored_name == query_name {
+        return true;
+    }
+    let stored_stem = Path::new(&stored)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    stored_stem == query
+}
+
+fn slug_for_file_name(title: &str) -> String {
+    let mut slug = String::new();
+    for character in title.chars() {
+        if character.is_alphanumeric() {
+            slug.push(character);
+        } else if (character.is_whitespace() || matches!(character, '-' | '_' | '.'))
+            && !slug.ends_with('-')
+            && !slug.is_empty()
+        {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "note".to_string()
+    } else {
+        slug.chars().take(80).collect()
+    }
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let temporary = path.with_extension(format!(
+        "{}.tmp-{}-{}",
+        path.extension()
+            .map(|extension| extension.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "tmp".to_string()),
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&temporary, bytes)?;
+    match std::fs::rename(&temporary, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(error)
+        }
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                decoded.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wikilinks_carry_their_alias_and_heading() {
+        let links =
+            scan_wikilinks("See [[The Keep|the gate]] and [[Watch#Stair]] and ![[pic.png]].");
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].target, "The Keep");
+        assert_eq!(links[0].alias.as_deref(), Some("the gate"));
+        assert_eq!(links[1].target, "Watch");
+        assert_eq!(links[1].heading.as_deref(), Some("Stair"));
+        assert!(links[2].embed);
+        assert_eq!(links[2].target, "pic.png");
+    }
+
+    #[test]
+    fn an_escaped_wikilink_is_text() {
+        let links = scan_wikilinks(r"\[[not a link]]");
+        assert!(links.is_empty());
+    }
+
+    #[test]
+    fn frontmatter_is_split_without_touching_the_body() {
+        let source = "---\nid: x\ntitle: T\n---\n\n# Heading\n\nText\n";
+        let (yaml, body) = split_frontmatter(source);
+        assert_eq!(yaml, Some("id: x\ntitle: T\n"));
+        assert_eq!(body, "\n# Heading\n\nText\n");
+    }
+
+    #[test]
+    fn a_file_without_frontmatter_is_all_body() {
+        let (yaml, body) = split_frontmatter("# Heading\n");
+        assert_eq!(yaml, None);
+        assert_eq!(body, "# Heading\n");
+    }
+
+    #[test]
+    fn unknown_frontmatter_fields_survive_a_round_trip() {
+        let source = "---\nid: 0d9f5c2e-3d6a-5c1e-8b0d-8f5a2c6e9b11\ntitle: Keep\nowner:\n  name: Rowan\n  level: 4\ntags: [a, b]\n---\n\n# Keep\n";
+        let note = Note::parse(source, Uuid::nil(), "fallback").expect("a note");
+        let written = note.to_markdown();
+        assert!(written.contains("owner:"));
+        assert!(written.contains("name: Rowan"));
+        let parsed = Note::parse(&written, Uuid::nil(), "fallback").expect("the note back");
+        assert_eq!(
+            parsed
+                .frontmatter
+                .get("owner")
+                .and_then(|owner| owner.get("level"))
+                .and_then(Value::as_i64),
+            Some(4)
+        );
+        assert_eq!(parsed.frontmatter.tags(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn an_untouched_note_keeps_its_frontmatter_block_exactly() {
+        let source = "---\n# this comment belongs to the DM\nid: 0d9f5c2e-3d6a-5c1e-8b0d-8f5a2c6e9b11\ntitle: Keep\n---\n\n# Keep\n";
+        let note = Note::parse(source, Uuid::nil(), "fallback").expect("a note");
+        assert_eq!(note.to_markdown(), source);
+    }
+
+    #[test]
+    fn a_title_falls_back_to_the_first_heading_then_the_file_stem() {
+        let note = Note::parse("# The Gate\n", Uuid::nil(), "gate").unwrap();
+        assert_eq!(note.title, "The Gate");
+        let note = Note::parse("Just text.\n", Uuid::nil(), "gate").unwrap();
+        assert_eq!(note.title, "gate");
+    }
+
+    #[test]
+    fn headings_make_a_table_of_contents() {
+        let analysis =
+            analyze_body("# One\n\n## Two Words\n\n```\n# not a heading\n```\n\nThree\n---\n")
+                .unwrap();
+        let texts: Vec<&str> = analysis
+            .headings
+            .iter()
+            .map(|heading| heading.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["One", "Two Words", "Three"]);
+        assert_eq!(analysis.headings[1].slug, "two-words");
+    }
+
+    #[test]
+    fn a_link_outside_the_notes_tree_is_reported() {
+        let directory = std::env::temp_dir().join(format!(
+            "planeweaver-notes-outside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let notes = directory.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let path = notes.join("Note.md");
+        std::fs::write(&path, "[](../../secret.png)\n").unwrap();
+        let store = NoteStore::new(&directory);
+        let index = store.index();
+        assert_eq!(index.notes.len(), 1);
+        assert!(index
+            .unresolved
+            .iter()
+            .any(|link| link.reason.contains("outside")));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+}

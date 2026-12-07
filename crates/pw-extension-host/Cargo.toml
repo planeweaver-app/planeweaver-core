@@ -1,0 +1,44 @@
+[package]
+name = "pw-extension-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Loads and supervises Planeweaver extensions."
+
+[features]
+# Wasmtime is large (tens of megabytes in a release binary and minutes of
+# compile time). It is off by default so the desktop, the web build and
+# `cargo test` do not pay for it unless the Wasm loader is wanted:
+#
+#   cargo build -p pw-extension-host --features wasm
+#   cargo test  -p pw-extension-host --features wasm
+#
+# `ExtensionHost::load` still exists without the feature; it reads and
+# validates the manifest and then reports that this build cannot instantiate
+# modules, which is better than a linker error at the call site.
+default = []
+wasm = ["dep:wasmtime", "dep:tracing"]
+
+[dependencies]
+pw-core = { workspace = true }
+pw-extension-api = { workspace = true }
+pw-extension-sdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true, optional = true }
+# Only the pieces the loader needs: the runtime, the Cranelift compiler and
+# `std`. The default feature set also brings the component model, the pooling
+# allocator, debugging built-ins, Wasm GC and the WAT text parser, none of
+# which this host uses.
+wasmtime = { version = "51", optional = true, default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+# Test modules are written as WAT so a trap, a loop and a lying payload are
+# readable in the test rather than hidden in a binary fixture.
+wat = "1"

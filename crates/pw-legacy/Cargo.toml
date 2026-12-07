@@ -1,0 +1,21 @@
+[package]
+name = "pw-legacy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "One-way importer for Dungeon Revealer Desktop's on-disk data."
+
+[dependencies]
+pw-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+# The fog is imported from a PNG alpha mask.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+# The tests build a legacy campaign's files.
+image = { version = "0.25", default-features = false, features = ["png"] }

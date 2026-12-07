@@ -1,0 +1,16 @@
+[package]
+name = "pw-extension-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The host-side API that Planeweaver extensions are written against."
+
+[dependencies]
+pw-core = { workspace = true }
+pw-extension-sdk = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }

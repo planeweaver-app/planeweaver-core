@@ -1,0 +1,9 @@
+{
+  "id": "com.planeweaver.extensions.sample",
+  "name": "Sample extension",
+  "version": "0.1.0",
+  "api_version": "1.0",
+  "capabilities": ["render_overlay"],
+  "entry": "pw_ext_sample.wasm",
+  "description": "Returns a fixed overlay. It proves a third-party crate builds against the guest SDK and loads in the host."
+}

@@ -1,0 +1,15 @@
+[package]
+name = "pw-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wire types shared by the Planeweaver backend and its clients. A projection of pw-core, never a fork of it."
+
+[dependencies]
+pw-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+

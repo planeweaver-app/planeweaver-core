@@ -1,0 +1,27 @@
+[package]
+name = "pw-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local, offline-first persistence: SQLite document store and content-addressed asset store."
+
+[dependencies]
+pw-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+# Markdown notes are CommonMark with GFM tables, task lists, strikethrough
+# and autolinks. `markdown` produces an mdast, so headings and links are read
+# from the syntax tree rather than by scanning text for '#' and '['.
+markdown = "1"
+# YAML frontmatter is read into a mapping rather than a struct: a note can
+# carry fields this crate does not know (a vault plugin's, a person's own) and
+# they must survive a write. serde_yaml's mapping preserves field order.
+serde_yaml = "0.9"
+# Thumbnails are decoded and re-encoded here, in the library, so the home
+# page can ask for a preview without owning image-decoding code. The
+# feature set is the one the desktop client opens.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }

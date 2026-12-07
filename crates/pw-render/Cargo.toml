@@ -1,0 +1,27 @@
+[package]
+name = "pw-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "wgpu renderer that executes a pw-viewer draw list. Shared by the desktop and web clients."
+
+[dependencies]
+pw-core = { workspace = true }
+pw-viewer = { workspace = true }
+thiserror = { workspace = true }
+# The renderer is the only place in the system that talks to a GPU.
+wgpu = "30"
+bytemuck = "1"
+# Rasterises the bundled label font into the renderer's glyph atlas. It is
+# already in the dependency tree through winit's client-side decorations, so
+# this adds no new transitive crates.
+ab_glyph = "0.2.32"
+
+[dev-dependencies]
+serde_json = { workspace = true }
+uuid = { workspace = true }
+# To create a device in a test without an async runtime.
+pollster = "1"
+# To write the rendered frame out as a PNG.
+image = { version = "0.25", default-features = false, features = ["png"] }

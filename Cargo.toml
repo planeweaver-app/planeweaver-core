@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pw-core",
+    "crates/pw-viewer",
+    "crates/pw-render",
+    "crates/pw-store",
+    "crates/pw-legacy",
+    "crates/pw-api",
+    "crates/pw-backend-client",
+    "crates/pw-extension-sdk",
+    "crates/pw-extension-api",
+    "crates/pw-extension-host",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+pw-core = { path = "crates/pw-core" }
+pw-viewer = { path = "crates/pw-viewer" }
+pw-render = { path = "crates/pw-render" }
+pw-store = { path = "crates/pw-store" }
+pw-legacy = { path = "crates/pw-legacy" }
+pw-api = { path = "crates/pw-api" }
+pw-backend-client = { path = "crates/pw-backend-client" }
+pw-extension-sdk = { path = "crates/pw-extension-sdk" }
+pw-extension-api = { path = "crates/pw-extension-api" }
+pw-extension-host = { path = "crates/pw-extension-host" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+tracing = "0.1"

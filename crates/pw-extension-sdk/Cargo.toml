@@ -1,0 +1,15 @@
+[package]
+name = "pw-extension-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The WebAssembly guest SDK for Planeweaver extensions: DTOs, the wire ABI and the exported symbols."
+# This crate is deliberately publishable on its own terms: it has no path
+# dependencies, no host-only crates and no platform assumptions. Nothing in
+# this repository is published today (the workspace is local), and publishing
+# is the maintainer's decision, not a side effect of adding the crate.
+publish = false
+
+[dependencies]
+serde = { workspace = true }
