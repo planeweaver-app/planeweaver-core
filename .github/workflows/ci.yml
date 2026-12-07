@@ -1,8 +1,14 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
-  pull_request:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
