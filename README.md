@@ -1,3 +1,5 @@
+English · [Español](README.es.md) · [中文](README.zh-CN.md)
+
 # planeweaver-core
 
 The shared Rust core of [Planeweaver](https://github.com/planeweaver-app/planeweaver-core):

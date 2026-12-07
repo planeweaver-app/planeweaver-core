@@ -1,3 +1,5 @@
+[English](README.md) · [Español](README.es.md) · 中文
+
 # planeweaver-core
 
 [Planeweaver](https://github.com/planeweaver-app/planeweaver-core) 的共享 Rust
