@@ -1028,6 +1028,11 @@ impl NoteStore {
             reason,
         })?;
         let path = self.notes_dir.join(&relative_path);
+        if !self.campaign.is_dir() {
+            return Err(NoteError::FolderGone {
+                path: self.campaign.clone(),
+            });
+        }
         match stamp_for(&path) {
             Ok(current) if current == expected => self.save(&relative_path, note),
             _ => Err(NoteError::ChangedOnDisk { path }),
@@ -2195,7 +2200,7 @@ fn slug_for_file_name(title: &str) -> String {
     let mut slug = String::new();
     for character in title.chars() {
         if character.is_alphanumeric() {
-            slug.push(character);
+            slug.extend(character.to_lowercase());
         } else if (character.is_whitespace() || matches!(character, '-' | '_' | '.'))
             && !slug.ends_with('-')
             && !slug.is_empty()
