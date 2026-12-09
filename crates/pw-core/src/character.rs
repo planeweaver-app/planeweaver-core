@@ -592,6 +592,204 @@ impl Sheet {
     }
 }
 
+/// One term of a computed value, for the editor's tooltip.
+///
+/// The key names the term's role, not its sentence: the desktop translates
+/// `base`, `dexterity`, `bonus`, `proficiency`, `magic`, `rank`, `override`
+/// and `ability` in its own catalogue. A term the formula skipped is absent,
+/// so the editor can show exactly the arithmetic that produced the number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Term {
+    pub key: &'static str,
+    pub value: i16,
+}
+
+impl Sheet {
+    /// The terms of the armour class total, in the order they are added.
+    pub fn ac_terms(&self) -> Vec<Term> {
+        if let Some(total) = self.armour.override_total {
+            return vec![Term {
+                key: "override",
+                value: total,
+            }];
+        }
+        let mut terms = vec![Term {
+            key: "base",
+            value: self.armour.base,
+        }];
+        if self.armour.add_dexterity {
+            let modifier = self.ability_modifier(Ability::Dexterity);
+            let value = match self.armour.dexterity_cap {
+                Some(cap) => modifier.min(cap),
+                None => modifier,
+            };
+            terms.push(Term {
+                key: "dexterity",
+                value,
+            });
+        }
+        if self.armour.bonus != 0 {
+            terms.push(Term {
+                key: "bonus",
+                value: self.armour.bonus,
+            });
+        }
+        terms
+    }
+
+    /// The terms of an attack's to-hit, in the order they are added.
+    pub fn attack_terms(&self, attack: &Attack) -> Vec<Term> {
+        if let Some(total) = attack.manual_total {
+            return vec![Term {
+                key: "override",
+                value: total,
+            }];
+        }
+        let mut terms = vec![Term {
+            key: "ability",
+            value: self.ability_modifier(attack.ability),
+        }];
+        if attack.proficient {
+            terms.push(Term {
+                key: "proficiency",
+                value: self.proficiency_bonus(),
+            });
+        }
+        if attack.magic_bonus != 0 {
+            terms.push(Term {
+                key: "magic",
+                value: attack.magic_bonus,
+            });
+        }
+        terms
+    }
+
+    /// The terms of a save's total.
+    pub fn save_terms(&self, ability: Ability) -> Vec<Term> {
+        let entry = self
+            .proficiencies
+            .saves
+            .get(&ability)
+            .copied()
+            .unwrap_or_default();
+        let mut terms = vec![Term {
+            key: "ability",
+            value: self.ability_modifier(ability),
+        }];
+        let rank = self.rank_bonus(entry.rank);
+        if rank != 0 {
+            terms.push(Term {
+                key: "rank",
+                value: rank,
+            });
+        }
+        if entry.bonus != 0 {
+            terms.push(Term {
+                key: "bonus",
+                value: entry.bonus,
+            });
+        }
+        terms
+    }
+
+    /// The terms of a skill's total.
+    pub fn skill_terms(&self, skill: Skill) -> Vec<Term> {
+        let entry = self
+            .proficiencies
+            .skills
+            .get(&skill)
+            .copied()
+            .unwrap_or_default();
+        let mut terms = vec![Term {
+            key: "ability",
+            value: self.ability_modifier(skill.ability()),
+        }];
+        let rank = self.rank_bonus(entry.rank);
+        if rank != 0 {
+            terms.push(Term {
+                key: "rank",
+                value: rank,
+            });
+        }
+        if entry.bonus != 0 {
+            terms.push(Term {
+                key: "bonus",
+                value: entry.bonus,
+            });
+        }
+        terms
+    }
+
+    /// The terms of a spell save DC, when the source has an ability.
+    pub fn spell_save_dc_terms(&self, source: &Spellcasting) -> Option<Vec<Term>> {
+        let ability = source.ability?;
+        let mut terms = vec![
+            Term {
+                key: "base",
+                value: 8,
+            },
+            Term {
+                key: "proficiency",
+                value: self.proficiency_bonus(),
+            },
+            Term {
+                key: "ability",
+                value: self.ability_modifier(ability),
+            },
+        ];
+        if source.save_dc_bonus != 0 {
+            terms.push(Term {
+                key: "bonus",
+                value: source.save_dc_bonus,
+            });
+        }
+        Some(terms)
+    }
+
+    /// The terms of a spell attack bonus, when the source has an ability.
+    pub fn spell_attack_terms(&self, source: &Spellcasting) -> Option<Vec<Term>> {
+        let ability = source.ability?;
+        let mut terms = vec![
+            Term {
+                key: "proficiency",
+                value: self.proficiency_bonus(),
+            },
+            Term {
+                key: "ability",
+                value: self.ability_modifier(ability),
+            },
+        ];
+        if source.attack_bonus != 0 {
+            terms.push(Term {
+                key: "bonus",
+                value: source.attack_bonus,
+            });
+        }
+        Some(terms)
+    }
+
+    /// The terms of the initiative total.
+    pub fn initiative_terms(&self) -> Vec<Term> {
+        if let Some(total) = self.initiative.override_total {
+            return vec![Term {
+                key: "override",
+                value: total,
+            }];
+        }
+        let mut terms = vec![Term {
+            key: "dexterity",
+            value: self.ability_modifier(Ability::Dexterity),
+        }];
+        if self.initiative.bonus != 0 {
+            terms.push(Term {
+                key: "bonus",
+                value: self.initiative.bonus,
+            });
+        }
+        terms
+    }
+}
+
 /// A profile's prose and identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
@@ -1849,6 +2047,95 @@ mod tests {
         character.sheet.short_rest(&[(pool, 1)], 5).unwrap();
         assert_eq!(character.sheet.hit_dice[0].spent, 2);
         assert_eq!(character.sheet.hit_points.current, 9);
+    }
+
+    #[test]
+    fn the_explanations_name_the_terms_that_make_the_number() {
+        let character = fixture();
+        let sheet = &character.sheet;
+        assert_eq!(
+            sheet.ac_terms(),
+            vec![
+                Term {
+                    key: "base",
+                    value: 10
+                },
+                Term {
+                    key: "dexterity",
+                    value: 3
+                }
+            ]
+        );
+        assert_eq!(
+            sheet.initiative_terms(),
+            vec![Term {
+                key: "dexterity",
+                value: 3
+            }]
+        );
+        let attack = Attack {
+            id: Uuid::new_v4(),
+            name: "Rapier".to_string(),
+            ability: Ability::Dexterity,
+            proficient: true,
+            magic_bonus: 1,
+            manual_total: None,
+            damage: String::new(),
+            damage_type: String::new(),
+            range: String::new(),
+            notes: String::new(),
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(
+            sheet.attack_terms(&attack),
+            vec![
+                Term {
+                    key: "ability",
+                    value: 3
+                },
+                Term {
+                    key: "proficiency",
+                    value: 3
+                },
+                Term {
+                    key: "magic",
+                    value: 1
+                }
+            ]
+        );
+        let source = Spellcasting {
+            id: Uuid::new_v4(),
+            class: "Wizard".to_string(),
+            ability: Some(Ability::Intelligence),
+            attack_bonus: 0,
+            save_dc_bonus: 0,
+            prepared_max: None,
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(
+            sheet.spell_save_dc_terms(&source),
+            Some(vec![
+                Term {
+                    key: "base",
+                    value: 8
+                },
+                Term {
+                    key: "proficiency",
+                    value: 3
+                },
+                Term {
+                    key: "ability",
+                    value: 3
+                }
+            ])
+        );
+        assert_eq!(
+            sheet.spell_save_dc_terms(&Spellcasting {
+                ability: None,
+                ..source
+            }),
+            None
+        );
     }
 
     #[test]
