@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::library::{is_image_path, session_path};
 use crate::notes::{LinkKind, NoteStore, ResolvedLink};
-use pw_core::character::Character;
+use pw_core::character::{Character, CharacterParseError};
 use pw_core::token::{Token, TokenSize};
 use pw_core::Point;
 
@@ -34,6 +34,12 @@ pub enum CharacterError {
     Read { path: PathBuf, reason: String },
     #[error("could not parse character {path}: {reason}")]
     Parse { path: PathBuf, reason: String },
+    #[error("character {path} was written by a newer Planeweaver (format {found}, this build reads {supported})")]
+    NewerFormat {
+        path: PathBuf,
+        found: u16,
+        supported: u16,
+    },
     #[error("could not write character {path}: {reason}")]
     Write { path: PathBuf, reason: String },
     #[error("character {0} does not exist")]
@@ -229,12 +235,7 @@ impl CharacterStore {
             path: path.clone(),
             reason: error.to_string(),
         })?;
-        let mut body =
-            serde_json::to_string_pretty(character).map_err(|error| CharacterError::Write {
-                path: path.clone(),
-                reason: error.to_string(),
-            })?;
-        body.push('\n');
+        let body = character.to_json();
         atomic_write(&path, body.as_bytes()).map_err(|error| CharacterError::Write {
             path: path.clone(),
             reason: error.to_string(),
@@ -499,9 +500,16 @@ fn load_character_file(path: &Path) -> Result<Character, CharacterError> {
         path: path.to_path_buf(),
         reason: error.to_string(),
     })?;
-    serde_json::from_str(&body).map_err(|error| CharacterError::Parse {
-        path: path.to_path_buf(),
-        reason: error.to_string(),
+    Character::from_json(&body).map_err(|error| match error {
+        CharacterParseError::NewerFormat { found, supported } => CharacterError::NewerFormat {
+            path: path.to_path_buf(),
+            found,
+            supported,
+        },
+        CharacterParseError::Json(reason) => CharacterError::Parse {
+            path: path.to_path_buf(),
+            reason,
+        },
     })
 }
 
@@ -527,6 +535,26 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "planeweaver-characters-{}-{name}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(path.join("maps")).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn the_character_file_is_named_by_id() {
         let store = CharacterStore::new("/tmp/campaign");
@@ -534,5 +562,111 @@ mod tests {
             store.path_for(Uuid::nil()),
             PathBuf::from("/tmp/campaign/characters/00000000-0000-0000-0000-000000000000.json")
         );
+    }
+
+    #[test]
+    fn a_v1_file_loads_and_is_saved_as_format_two() {
+        let temp = TempDir::new("v1");
+        let store = CharacterStore::new(&temp.0);
+        let id = Uuid::new_v4();
+        let path = store.path_for(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"id":"{id}","name":"Old Rowan","attributes":[{{"key":"Level","value":{{"type":"number","value":3}}}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        let character = store.load(id).unwrap();
+        assert_eq!(character.name, "Old Rowan");
+        assert_eq!(character.format, 2);
+        assert_eq!(character.attributes.len(), 1);
+        let saved = store.save(&character).unwrap();
+        let body = std::fs::read_to_string(saved).unwrap();
+        assert!(body.contains("\"format\": 2"));
+        assert!(body.contains("Old Rowan"));
+    }
+
+    #[test]
+    fn a_newer_format_is_reported_and_not_rewritten() {
+        let temp = TempDir::new("newer");
+        let store = CharacterStore::new(&temp.0);
+        let id = Uuid::new_v4();
+        let path = store.path_for(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body = format!(r#"{{"format":99,"id":"{id}","name":"Future"}}"#);
+        std::fs::write(&path, &body).unwrap();
+        let error = store.load(id).unwrap_err();
+        assert!(matches!(
+            error,
+            CharacterError::NewerFormat { found: 99, .. }
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        let index = store.scan();
+        assert!(index.characters.is_empty());
+        assert_eq!(index.errors.len(), 1);
+    }
+
+    #[test]
+    fn unknown_fields_survive_a_load_edit_and_save() {
+        let temp = TempDir::new("unknown");
+        let store = CharacterStore::new(&temp.0);
+        let id = Uuid::new_v4();
+        let path = store.path_for(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(r#"{{"id":"{id}","name":"Rowan","plugin":{{"kept":true}}}}"#),
+        )
+        .unwrap();
+        let mut character = store.load(id).unwrap();
+        character.name = "Rowan the Second".to_string();
+        store.save(&character).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("Rowan the Second"));
+        assert!(body.contains("\"plugin\""));
+        assert!(body.contains("kept"));
+    }
+
+    #[test]
+    fn a_character_name_cannot_be_empty_and_rename_keeps_the_id() {
+        let temp = TempDir::new("rename");
+        let store = CharacterStore::new(&temp.0);
+        assert!(store.create("   ").is_err());
+        let character = store.create("Rowan").unwrap();
+        let path = store.path_for(character.id);
+        assert!(path.is_file());
+        let report = store.rename(character.id, "Captain Rowan").unwrap();
+        assert_eq!(report.character, character.id);
+        assert_eq!(report.name, "Captain Rowan");
+        assert_eq!(store.load(character.id).unwrap().name, "Captain Rowan");
+        assert_eq!(store.path_for(character.id), path);
+    }
+
+    #[test]
+    fn a_token_carries_the_link_the_name_and_the_avatar() {
+        let temp = TempDir::new("token");
+        let store = CharacterStore::new(&temp.0);
+        let mut character = store.create("Rowan").unwrap();
+        let source = temp.0.join("rowan.png");
+        image::RgbaImage::from_raw(2, 2, vec![10; 16])
+            .unwrap()
+            .save(&source)
+            .unwrap();
+        store.set_avatar(&mut character, &source).unwrap();
+        store.save(&character).unwrap();
+        let token = store
+            .token_for(
+                character.id,
+                Uuid::new_v4(),
+                Point::new(70.0, 70.0),
+                TokenSize::ONE,
+            )
+            .unwrap();
+        assert_eq!(token.character, Some(character.id));
+        assert_eq!(token.label, "Rowan");
+        assert!(token.image.is_some());
     }
 }

@@ -1,30 +1,35 @@
 //! Characters: the people and creatures a campaign is about.
 //!
-//! A character is deliberately small. It has a name, an optional avatar, and
-//! a list of attributes the DM defines (`Level: 4`, `Class: Rogue`, ...).
-//! Everything else a character needs — its history, its secrets, its
-//! relationships — is a Markdown note attached to it, not a field on this
-//! struct. That keeps the sheet open to whatever a particular campaign cares
-//! about without inventing a schema for it.
+//! A character is one JSON file in the campaign's `characters/` directory. The
+//! model here is the shared contract the desktop, the web client, the mobile
+//! companion and the tests agree on: it has no filesystem or UI dependency.
 //!
-//! The model is pure: the avatar is a string that the persistence layer
-//! resolves inside the campaign. The desktop client stores the character as
-//! one JSON file and the avatar as an image beside the campaign's other
-//! character files, so a filesystem copy of the campaign carries both.
+//! # Format 2
+//!
+//! The first format had `id`, `name`, `avatar` and a free list of
+//! `attributes`. Format 2 keeps all of those and adds the 5e sheet described in
+//! `docs/characters.md` §3. A format-1 file loads into this type with the
+//! defaults below; its `attributes` are never dropped. The computed formulas
+//! live here (§3.11), not in the editor, so every client gets the same
+//! arithmetic.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::map::AssetRef;
+use crate::map::{AssetRef, Revision};
 use crate::token::{Token, TokenSize};
 use crate::Point;
 
+/// The format this build writes.
+pub const CHARACTER_FORMAT: u16 = 2;
+
+fn default_format() -> u16 {
+    1
+}
+
 /// The type of an attribute's value.
-///
-/// Text and numbers are enough for the sheets the original application
-/// supports (level, hit points, armour class, class, race). The enum is the
-/// extension point: a boolean or a dice expression is a new variant, not a
-/// new field on every character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AttributeType {
@@ -33,10 +38,6 @@ pub enum AttributeType {
 }
 
 /// One value a character attribute can hold.
-///
-/// Serialised as `{ "type": "number", "value": 4 }`, so a reader that only
-/// knows text still sees the field and can report an unknown type instead of
-/// mistaking the number for text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "lowercase")]
 pub enum AttributeValue {
@@ -96,6 +97,8 @@ impl From<i64> for AttributeValue {
 pub struct CharacterAttribute {
     pub key: String,
     pub value: AttributeValue,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl CharacterAttribute {
@@ -103,6 +106,7 @@ impl CharacterAttribute {
         Self {
             key: key.into(),
             value: AttributeValue::Text(value.into()),
+            extra: BTreeMap::new(),
         }
     }
 
@@ -110,42 +114,63 @@ impl CharacterAttribute {
         Self {
             key: key.into(),
             value: AttributeValue::Number(value.into()),
+            extra: BTreeMap::new(),
         }
     }
 }
 
 /// A character in a campaign.
-///
-/// `id` is stable across renames and survives a copy of the campaign: it is
-/// written in the character's own file, never derived from its name or path.
-/// `avatar` is a campaign-relative path (for example
-/// `characters/avatars/<id>.png`) or `None` when the character has no
-/// portrait yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Character {
+    /// Missing in the first format; 1 there, 2 here.
+    #[serde(default = "default_format")]
+    pub format: u16,
     pub id: Uuid,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
-    #[serde(default)]
+    /// The first format's fields and the homebrew escape hatch. Never removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attributes: Vec<CharacterAttribute>,
+    #[serde(default)]
+    pub sheet: Sheet,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<CharacterSource>,
+    /// Per-character merge revision. Zero in a file that predates it.
+    #[serde(default)]
+    pub revision: Revision,
+    /// Unknown top-level keys, preserved across a read and a write.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for Character {
+    fn default() -> Self {
+        Self {
+            format: CHARACTER_FORMAT,
+            id: Uuid::nil(),
+            name: String::new(),
+            avatar: None,
+            attributes: Vec::new(),
+            sheet: Sheet::default(),
+            source: None,
+            revision: Revision::default(),
+            extra: BTreeMap::new(),
+        }
+    }
 }
 
 impl Character {
-    /// A new character with an id, a name and no avatar or attributes.
+    /// A new character with an id, a name and an empty sheet.
     pub fn new(id: Uuid, name: impl Into<String>) -> Self {
         Self {
             id,
             name: name.into(),
-            avatar: None,
-            attributes: Vec::new(),
+            ..Self::default()
         }
     }
 
     /// The attribute with this key, if the sheet has one.
-    ///
-    /// Keys are matched exactly. A sheet is a DM's own list, so `Level` and
-    /// `level` are two attributes, not a spelling mistake to correct.
     pub fn attribute(&self, key: &str) -> Option<&CharacterAttribute> {
         self.attributes
             .iter()
@@ -153,9 +178,6 @@ impl Character {
     }
 
     /// Set an attribute, replacing the value when the key already exists.
-    ///
-    /// The order of the sheet is preserved: a replacement stays where the
-    /// attribute was, and a new one is appended.
     pub fn set_attribute(&mut self, key: impl Into<String>, value: impl Into<AttributeValue>) {
         let key = key.into();
         let value = value.into();
@@ -166,7 +188,11 @@ impl Character {
         {
             attribute.value = value;
         } else {
-            self.attributes.push(CharacterAttribute { key, value });
+            self.attributes.push(CharacterAttribute {
+                key,
+                value,
+                extra: BTreeMap::new(),
+            });
         }
     }
 
@@ -180,11 +206,6 @@ impl Character {
     }
 
     /// The avatar as an asset reference, when the character has one.
-    ///
-    /// The reference is the campaign-relative path stored on the character.
-    /// `AssetRef` is the application's opaque "name of an image the asset
-    /// source knows"; for a character avatar that name is a path inside the
-    /// campaign, which is what makes the portrait travel with the campaign.
     pub fn avatar_asset(&self) -> Option<AssetRef> {
         self.avatar
             .as_ref()
@@ -192,12 +213,6 @@ impl Character {
     }
 
     /// A token for this character at `position`.
-    ///
-    /// The token carries the character's id, its name as the label, and its
-    /// avatar as the image when there is one. Everything else is a new
-    /// token's default: the DM still decides visibility, size, colour and
-    /// whether it is locked. The character link is what survives a save and
-    /// a load; it is not a second copy of the sheet.
     pub fn token_at(&self, token_id: Uuid, position: Point, size: TokenSize) -> Token {
         let mut token = Token::new(token_id, position, size);
         token.label = self.name.clone();
@@ -205,87 +220,1669 @@ impl Character {
         token.image = self.avatar_asset();
         token
     }
+
+    /// Read a file body, migrating format 1 and refusing a newer format.
+    pub fn from_json(body: &str) -> Result<Self, CharacterParseError> {
+        let value: serde_json::Value = serde_json::from_str(body)
+            .map_err(|error| CharacterParseError::Json(error.to_string()))?;
+        let format = value
+            .get("format")
+            .and_then(|value| value.as_u64())
+            .map(|value| value as u16)
+            .unwrap_or(1);
+        if format > CHARACTER_FORMAT {
+            return Err(CharacterParseError::NewerFormat {
+                found: format,
+                supported: CHARACTER_FORMAT,
+            });
+        }
+        let mut character: Self = serde_json::from_value(value)
+            .map_err(|error| CharacterParseError::Json(error.to_string()))?;
+        // v1 -> v2 is a no-op plus the format field: the attributes stay.
+        character.format = CHARACTER_FORMAT;
+        Ok(character)
+    }
+
+    /// The exact bytes written to disk.
+    pub fn to_json(&self) -> String {
+        let mut character = self.clone();
+        character.format = CHARACTER_FORMAT;
+        let mut body = serde_json::to_string_pretty(&character).expect("a character serialises");
+        body.push('\n');
+        body
+    }
+}
+
+/// Why a character file could not be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CharacterParseError {
+    #[error("the character is not valid JSON: {0}")]
+    Json(String),
+    #[error("the character was written by a newer Planeweaver (format {found}, this build reads {supported})")]
+    NewerFormat { found: u16, supported: u16 },
+}
+
+/// Provenance of an imported character. The extension supplies the provider
+/// fields; the host supplies the preserved file and the import time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CharacterSource {
+    pub provider: String,
+    pub remote_id: String,
+    pub url: String,
+    pub schema_version: u32,
+    pub archive_name: String,
+    pub raw: String,
+    pub imported_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
+}
+
+/// The sheet: every field a 5e character needs at the table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sheet {
+    #[serde(default = "default_ruleset")]
+    pub ruleset: String,
+    #[serde(default)]
+    pub encumbrance_variant: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proficiency_bonus_override: Option<i16>,
+    #[serde(default)]
+    pub profile: Profile,
+    #[serde(default)]
+    pub classes: Vec<ClassLevel>,
+    #[serde(default)]
+    pub abilities: Abilities,
+    #[serde(default)]
+    pub proficiencies: Proficiencies,
+    #[serde(default)]
+    pub hit_points: HitPoints,
+    #[serde(default)]
+    pub hit_dice: Vec<HitDicePool>,
+    #[serde(default)]
+    pub armour: Armour,
+    #[serde(default)]
+    pub speed: Speed,
+    #[serde(default)]
+    pub initiative: Initiative,
+    #[serde(default)]
+    pub attacks: Vec<Attack>,
+    #[serde(default)]
+    pub spellcasting: Vec<Spellcasting>,
+    #[serde(default)]
+    pub spell_slots: Vec<SpellSlotLevel>,
+    #[serde(default)]
+    pub spells: Vec<Spell>,
+    #[serde(default)]
+    pub inventory: Vec<Item>,
+    #[serde(default)]
+    pub currency: Currency,
+    #[serde(default)]
+    pub features: Vec<Feature>,
+    #[serde(default)]
+    pub resources: Vec<Resource>,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concentration: Option<Concentration>,
+    #[serde(default)]
+    pub sharing: Sharing,
+    /// Markdown. Kept as text; the first editor does not render it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn default_ruleset() -> String {
+    "dnd5e-2014".to_string()
+}
+
+impl Default for Sheet {
+    fn default() -> Self {
+        Self {
+            ruleset: default_ruleset(),
+            encumbrance_variant: false,
+            proficiency_bonus_override: None,
+            profile: Profile::default(),
+            classes: Vec::new(),
+            abilities: Abilities::default(),
+            proficiencies: Proficiencies::default(),
+            hit_points: HitPoints::default(),
+            hit_dice: Vec::new(),
+            armour: Armour::default(),
+            speed: Speed::default(),
+            initiative: Initiative::default(),
+            attacks: Vec::new(),
+            spellcasting: Vec::new(),
+            spell_slots: Vec::new(),
+            spells: Vec::new(),
+            inventory: Vec::new(),
+            currency: Currency::default(),
+            features: Vec::new(),
+            resources: Vec::new(),
+            conditions: Vec::new(),
+            concentration: None,
+            sharing: Sharing::default(),
+            notes: String::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl Sheet {
+    /// Total level: the sum of class levels, clamped to 20.
+    pub fn level(&self) -> u8 {
+        self.classes
+            .iter()
+            .map(|class| class.level as u32)
+            .sum::<u32>()
+            .min(20) as u8
+    }
+
+    /// The proficiency bonus, or the override for a monster/NPC.
+    pub fn proficiency_bonus(&self) -> i16 {
+        if let Some(override_bonus) = self.proficiency_bonus_override {
+            return override_bonus;
+        }
+        let level = self.level();
+        if level == 0 {
+            0
+        } else {
+            2 + ((level as i16 - 1) / 4)
+        }
+    }
+
+    pub fn ability_modifier(&self, ability: Ability) -> i16 {
+        (self.abilities.score(ability) - 10).div_euclid(2)
+    }
+
+    pub fn save_bonus(&self, ability: Ability) -> i16 {
+        let entry = self
+            .proficiencies
+            .saves
+            .get(&ability)
+            .copied()
+            .unwrap_or_default();
+        self.ability_modifier(ability) + self.rank_bonus(entry.rank) + entry.bonus
+    }
+
+    pub fn skill_bonus(&self, skill: Skill) -> i16 {
+        let entry = self
+            .proficiencies
+            .skills
+            .get(&skill)
+            .copied()
+            .unwrap_or_default();
+        self.ability_modifier(skill.ability()) + self.rank_bonus(entry.rank) + entry.bonus
+    }
+
+    pub fn passive(&self, skill: Skill) -> i16 {
+        10 + self.skill_bonus(skill)
+    }
+
+    fn rank_bonus(&self, rank: ProficiencyRank) -> i16 {
+        match rank {
+            ProficiencyRank::Untrained => 0,
+            ProficiencyRank::Half => self.proficiency_bonus() / 2,
+            ProficiencyRank::Proficient => self.proficiency_bonus(),
+            ProficiencyRank::Expertise => self.proficiency_bonus() * 2,
+        }
+    }
+
+    pub fn initiative_total(&self) -> i16 {
+        self.initiative
+            .override_total
+            .unwrap_or_else(|| self.ability_modifier(Ability::Dexterity) + self.initiative.bonus)
+    }
+
+    pub fn ac_total(&self) -> i16 {
+        if let Some(total) = self.armour.override_total {
+            return total;
+        }
+        let dexterity = if self.armour.add_dexterity {
+            let modifier = self.ability_modifier(Ability::Dexterity);
+            match self.armour.dexterity_cap {
+                Some(cap) => modifier.min(cap),
+                None => modifier,
+            }
+        } else {
+            0
+        };
+        self.armour.base + dexterity + self.armour.bonus
+    }
+
+    pub fn attack_bonus(&self, attack: &Attack) -> i16 {
+        if let Some(total) = attack.manual_total {
+            return total;
+        }
+        self.ability_modifier(attack.ability)
+            + if attack.proficient {
+                self.proficiency_bonus()
+            } else {
+                0
+            }
+            + attack.magic_bonus
+    }
+
+    pub fn spell_save_dc(&self, source: &Spellcasting) -> Option<i16> {
+        source.ability.map(|ability| {
+            8 + self.proficiency_bonus() + self.ability_modifier(ability) + source.save_dc_bonus
+        })
+    }
+
+    pub fn spell_attack_bonus(&self, source: &Spellcasting) -> Option<i16> {
+        source.ability.map(|ability| {
+            self.proficiency_bonus() + self.ability_modifier(ability) + source.attack_bonus
+        })
+    }
+
+    pub fn carry_capacity_lb(&self) -> f64 {
+        self.abilities.strength.max(0) as f64 * 15.0
+    }
+
+    pub fn total_weight_lb(&self) -> f64 {
+        self.inventory
+            .iter()
+            .map(|item| item.quantity as f64 * item.weight_lb)
+            .sum()
+    }
+
+    pub fn encumbrance(&self) -> Encumbrance {
+        let weight = self.total_weight_lb();
+        let strength = self.abilities.strength.max(0) as f64;
+        if weight > self.carry_capacity_lb() {
+            return Encumbrance::OverCapacity;
+        }
+        if !self.encumbrance_variant {
+            return Encumbrance::Unencumbered;
+        }
+        if weight > strength * 10.0 {
+            Encumbrance::HeavilyEncumbered
+        } else if weight > strength * 5.0 {
+            Encumbrance::Encumbered
+        } else {
+            Encumbrance::Unencumbered
+        }
+    }
+
+    pub fn attuned_count(&self) -> usize {
+        self.inventory.iter().filter(|item| item.attuned).count()
+    }
+
+    pub fn total_gp(&self) -> f64 {
+        self.currency.cp as f64 / 100.0
+            + self.currency.sp as f64 / 10.0
+            + self.currency.ep as f64 / 2.0
+            + self.currency.gp as f64
+            + self.currency.pp as f64 * 10.0
+    }
+
+    pub fn resource_left(&self, resource: &Resource) -> u32 {
+        resource.max.saturating_sub(resource.used)
+    }
+
+    /// The number of prepared spells supplied by one spellcasting row.
+    pub fn prepared_count(&self, source: &Spellcasting) -> usize {
+        self.spells
+            .iter()
+            .filter(|spell| {
+                spell.source == Some(source.id)
+                    && spell.prepared
+                    && !spell.always_prepared
+                    && spell.level > 0
+            })
+            .count()
+    }
+
+    /// A short rest: spend the chosen hit dice, then heal.
+    pub fn short_rest(&mut self, spend: &[(Uuid, u8)], healing: i16) -> Result<(), String> {
+        for (id, count) in spend {
+            let Some(pool) = self.hit_dice.iter_mut().find(|pool| pool.id == *id) else {
+                return Err("no such hit die".to_string());
+            };
+            let left = pool.total.saturating_sub(pool.spent);
+            if *count > left {
+                return Err("not enough hit dice".to_string());
+            }
+        }
+        for (id, count) in spend {
+            if let Some(pool) = self.hit_dice.iter_mut().find(|pool| pool.id == *id) {
+                pool.spent = pool.spent.saturating_add(*count);
+            }
+        }
+        self.hit_points.heal(healing);
+        for resource in &mut self.resources {
+            if resource.reset == "short_rest" {
+                resource.used = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// A long rest: restore HP, half the hit dice, slots and long-rest
+    /// resources, one exhaustion level, concentration and death saves.
+    pub fn long_rest(&mut self) {
+        self.hit_points.current = self.hit_points.max;
+        self.hit_points.temp = 0;
+        self.hit_points.death_saves = DeathSaves::default();
+        for pool in &mut self.hit_dice {
+            let regain = (pool.total as u32 / 2).max(1) as u8;
+            pool.spent = pool.spent.saturating_sub(regain);
+        }
+        for slot in &mut self.spell_slots {
+            slot.used = 0;
+        }
+        for resource in &mut self.resources {
+            if resource.reset == "long_rest" || resource.reset == "dawn" {
+                resource.used = 0;
+            }
+        }
+        for condition in &mut self.conditions {
+            if condition.name == "exhaustion" {
+                if let Some(level) = condition.exhaustion {
+                    if level <= 1 {
+                        condition.exhaustion = None;
+                    } else {
+                        condition.exhaustion = Some(level - 1);
+                    }
+                }
+            }
+        }
+        self.concentration = None;
+    }
+}
+
+/// A profile's prose and identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    #[serde(default)]
+    pub kind: CharacterKind,
+    #[serde(default)]
+    pub species: String,
+    #[serde(default)]
+    pub background: String,
+    #[serde(default)]
+    pub alignment: String,
+    #[serde(default)]
+    pub gender: String,
+    #[serde(default)]
+    pub player: String,
+    #[serde(default)]
+    pub xp: u32,
+    #[serde(default)]
+    pub age: String,
+    #[serde(default)]
+    pub height: String,
+    #[serde(default)]
+    pub weight: String,
+    #[serde(default)]
+    pub eyes: String,
+    #[serde(default)]
+    pub hair: String,
+    #[serde(default)]
+    pub appearance: String,
+    #[serde(default)]
+    pub personality: String,
+    #[serde(default)]
+    pub ideals: String,
+    #[serde(default)]
+    pub bonds: String,
+    #[serde(default)]
+    pub flaws: String,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            kind: CharacterKind::Pc,
+            species: String::new(),
+            background: String::new(),
+            alignment: String::new(),
+            gender: String::new(),
+            player: String::new(),
+            xp: 0,
+            age: String::new(),
+            height: String::new(),
+            weight: String::new(),
+            eyes: String::new(),
+            hair: String::new(),
+            appearance: String::new(),
+            personality: String::new(),
+            ideals: String::new(),
+            bonds: String::new(),
+            flaws: String::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// A class and its level.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClassLevel {
+    pub id: Uuid,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub subclass: String,
+    #[serde(default)]
+    pub level: u8,
+    #[serde(default)]
+    pub hit_die: Die,
+    #[serde(default)]
+    pub caster: CasterKind,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// The six ability scores.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Abilities {
+    #[serde(default = "default_score")]
+    pub strength: i16,
+    #[serde(default = "default_score")]
+    pub dexterity: i16,
+    #[serde(default = "default_score")]
+    pub constitution: i16,
+    #[serde(default = "default_score")]
+    pub intelligence: i16,
+    #[serde(default = "default_score")]
+    pub wisdom: i16,
+    #[serde(default = "default_score")]
+    pub charisma: i16,
+}
+
+fn default_score() -> i16 {
+    10
+}
+
+impl Default for Abilities {
+    fn default() -> Self {
+        Self {
+            strength: 10,
+            dexterity: 10,
+            constitution: 10,
+            intelligence: 10,
+            wisdom: 10,
+            charisma: 10,
+        }
+    }
+}
+
+impl Abilities {
+    pub fn score(&self, ability: Ability) -> i16 {
+        match ability {
+            Ability::Strength => self.strength,
+            Ability::Dexterity => self.dexterity,
+            Ability::Constitution => self.constitution,
+            Ability::Intelligence => self.intelligence,
+            Ability::Wisdom => self.wisdom,
+            Ability::Charisma => self.charisma,
+        }
+    }
+
+    pub fn score_mut(&mut self, ability: Ability) -> &mut i16 {
+        match ability {
+            Ability::Strength => &mut self.strength,
+            Ability::Dexterity => &mut self.dexterity,
+            Ability::Constitution => &mut self.constitution,
+            Ability::Intelligence => &mut self.intelligence,
+            Ability::Wisdom => &mut self.wisdom,
+            Ability::Charisma => &mut self.charisma,
+        }
+    }
+}
+
+/// The six abilities, in the order a sheet lists them.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Ability {
+    #[default]
+    Strength,
+    Dexterity,
+    Constitution,
+    Intelligence,
+    Wisdom,
+    Charisma,
+}
+
+impl Ability {
+    pub const ALL: [Ability; 6] = [
+        Ability::Strength,
+        Ability::Dexterity,
+        Ability::Constitution,
+        Ability::Intelligence,
+        Ability::Wisdom,
+        Ability::Charisma,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Ability::Strength => "strength",
+            Ability::Dexterity => "dexterity",
+            Ability::Constitution => "constitution",
+            Ability::Intelligence => "intelligence",
+            Ability::Wisdom => "wisdom",
+            Ability::Charisma => "charisma",
+        }
+    }
+
+    pub const fn short(self) -> &'static str {
+        match self {
+            Ability::Strength => "STR",
+            Ability::Dexterity => "DEX",
+            Ability::Constitution => "CON",
+            Ability::Intelligence => "INT",
+            Ability::Wisdom => "WIS",
+            Ability::Charisma => "CHA",
+        }
+    }
+}
+
+/// The eighteen standard 5e skills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Skill {
+    Acrobatics,
+    AnimalHandling,
+    Arcana,
+    Athletics,
+    Deception,
+    History,
+    Insight,
+    Intimidation,
+    Investigation,
+    Medicine,
+    Nature,
+    Perception,
+    Performance,
+    Persuasion,
+    Religion,
+    SleightOfHand,
+    Stealth,
+    Survival,
+}
+
+impl Skill {
+    pub const ALL: [Skill; 18] = [
+        Skill::Acrobatics,
+        Skill::AnimalHandling,
+        Skill::Arcana,
+        Skill::Athletics,
+        Skill::Deception,
+        Skill::History,
+        Skill::Insight,
+        Skill::Intimidation,
+        Skill::Investigation,
+        Skill::Medicine,
+        Skill::Nature,
+        Skill::Perception,
+        Skill::Performance,
+        Skill::Persuasion,
+        Skill::Religion,
+        Skill::SleightOfHand,
+        Skill::Stealth,
+        Skill::Survival,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Skill::Acrobatics => "acrobatics",
+            Skill::AnimalHandling => "animal_handling",
+            Skill::Arcana => "arcana",
+            Skill::Athletics => "athletics",
+            Skill::Deception => "deception",
+            Skill::History => "history",
+            Skill::Insight => "insight",
+            Skill::Intimidation => "intimidation",
+            Skill::Investigation => "investigation",
+            Skill::Medicine => "medicine",
+            Skill::Nature => "nature",
+            Skill::Perception => "perception",
+            Skill::Performance => "performance",
+            Skill::Persuasion => "persuasion",
+            Skill::Religion => "religion",
+            Skill::SleightOfHand => "sleight_of_hand",
+            Skill::Stealth => "stealth",
+            Skill::Survival => "survival",
+        }
+    }
+
+    pub const fn ability(self) -> Ability {
+        match self {
+            Skill::Acrobatics | Skill::SleightOfHand | Skill::Stealth => Ability::Dexterity,
+            Skill::AnimalHandling
+            | Skill::Insight
+            | Skill::Medicine
+            | Skill::Perception
+            | Skill::Survival => Ability::Wisdom,
+            Skill::Arcana
+            | Skill::History
+            | Skill::Investigation
+            | Skill::Nature
+            | Skill::Religion => Ability::Intelligence,
+            Skill::Athletics => Ability::Strength,
+            Skill::Deception | Skill::Intimidation | Skill::Performance | Skill::Persuasion => {
+                Ability::Charisma
+            }
+        }
+    }
+}
+
+/// How proficient a save or skill is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProficiencyRank {
+    #[default]
+    Untrained,
+    Half,
+    Proficient,
+    Expertise,
+}
+
+/// Advantage on a roll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Advantage {
+    #[default]
+    None,
+    Advantage,
+    Disadvantage,
+}
+
+/// One save's proficiency and bonus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SaveEntry {
+    #[serde(default)]
+    pub rank: ProficiencyRank,
+    #[serde(default)]
+    pub bonus: i16,
+    #[serde(default)]
+    pub advantage: Advantage,
+}
+
+/// One skill's proficiency and bonus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SkillEntry {
+    #[serde(default)]
+    pub rank: ProficiencyRank,
+    #[serde(default)]
+    pub bonus: i16,
+    #[serde(default)]
+    pub advantage: Advantage,
+}
+
+/// Saves, skills and the free-text proficiency lists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Proficiencies {
+    #[serde(default)]
+    pub saves: BTreeMap<Ability, SaveEntry>,
+    #[serde(default)]
+    pub skills: BTreeMap<Skill, SkillEntry>,
+    #[serde(default)]
+    pub custom_skills: Vec<CustomSkill>,
+    #[serde(default)]
+    pub armour: Vec<String>,
+    #[serde(default)]
+    pub weapons: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
+/// A homebrew skill.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomSkill {
+    pub id: Uuid,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub ability: Ability,
+    #[serde(default)]
+    pub rank: ProficiencyRank,
+    #[serde(default)]
+    pub bonus: i16,
+    #[serde(default)]
+    pub advantage: Advantage,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Hit points and death saves.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct HitPoints {
+    #[serde(default)]
+    pub max: i16,
+    #[serde(default)]
+    pub current: i16,
+    #[serde(default)]
+    pub temp: i16,
+    #[serde(default)]
+    pub death_saves: DeathSaves,
+}
+
+impl HitPoints {
+    /// Damage takes temporary HP first, then current, never below zero.
+    pub fn damage(&mut self, amount: i16) {
+        let amount = amount.max(0);
+        let from_temp = amount.min(self.temp.max(0));
+        self.temp -= from_temp;
+        self.current = (self.current - (amount - from_temp)).max(0);
+    }
+
+    /// Healing caps at the maximum.
+    pub fn heal(&mut self, amount: i16) {
+        self.current = (self.current + amount.max(0)).min(self.max);
+    }
+
+    /// "Unhurt", "Bloodied", "Down" or "Stable", as a word the UI can key.
+    pub fn band(&self) -> &'static str {
+        if self.current <= 0 {
+            if self.death_saves.successes >= 3 {
+                "stable"
+            } else {
+                "down"
+            }
+        } else if self.max > 0 && self.current * 2 <= self.max {
+            "bloodied"
+        } else {
+            "unhurt"
+        }
+    }
+}
+
+/// Death save successes and failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DeathSaves {
+    #[serde(default)]
+    pub successes: u8,
+    #[serde(default)]
+    pub failures: u8,
+}
+
+impl DeathSaves {
+    pub fn clamp(&mut self) {
+        self.successes = self.successes.min(3);
+        self.failures = self.failures.min(3);
+    }
+}
+
+/// One pool of hit dice, by die.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HitDicePool {
+    pub id: Uuid,
+    #[serde(default)]
+    pub die: Die,
+    #[serde(default)]
+    pub total: u8,
+    #[serde(default)]
+    pub spent: u8,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// A die.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Die {
+    D4,
+    D6,
+    #[default]
+    D8,
+    D10,
+    D12,
+    D20,
+    D100,
+}
+
+impl Die {
+    pub const fn sides(self) -> u8 {
+        match self {
+            Die::D4 => 4,
+            Die::D6 => 6,
+            Die::D8 => 8,
+            Die::D10 => 10,
+            Die::D12 => 12,
+            Die::D20 => 20,
+            Die::D100 => 100,
+        }
+    }
+}
+
+/// Armour class as base + terms, with an override.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Armour {
+    #[serde(default = "default_ac_base")]
+    pub base: i16,
+    #[serde(default = "default_true")]
+    pub add_dexterity: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dexterity_cap: Option<i16>,
+    #[serde(default)]
+    pub bonus: i16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_total: Option<i16>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn default_ac_base() -> i16 {
+    10
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Armour {
+    fn default() -> Self {
+        Self {
+            base: 10,
+            add_dexterity: true,
+            dexterity_cap: None,
+            bonus: 0,
+            override_total: None,
+            note: String::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// Walking, flying, swimming, climbing and burrowing speeds, in feet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Speed {
+    #[serde(default = "default_walk")]
+    pub walk: u16,
+    #[serde(default)]
+    pub fly: u16,
+    #[serde(default)]
+    pub swim: u16,
+    #[serde(default)]
+    pub climb: u16,
+    #[serde(default)]
+    pub burrow: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+fn default_walk() -> u16 {
+    30
+}
+
+impl Default for Speed {
+    fn default() -> Self {
+        Self {
+            walk: 30,
+            fly: 0,
+            swim: 0,
+            climb: 0,
+            burrow: 0,
+            note: String::new(),
+        }
+    }
+}
+
+/// Initiative bonus, advantage and an override.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Initiative {
+    #[serde(default)]
+    pub bonus: i16,
+    #[serde(default)]
+    pub advantage: Advantage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_total: Option<i16>,
+}
+
+/// One attack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Attack {
+    pub id: Uuid,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub ability: Ability,
+    #[serde(default = "default_true")]
+    pub proficient: bool,
+    #[serde(default)]
+    pub magic_bonus: i16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_total: Option<i16>,
+    #[serde(default)]
+    pub damage: String,
+    #[serde(default)]
+    pub damage_type: String,
+    #[serde(default)]
+    pub range: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// A spellcasting source (a class, usually).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Spellcasting {
+    pub id: Uuid,
+    #[serde(default)]
+    pub class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ability: Option<Ability>,
+    #[serde(default)]
+    pub attack_bonus: i16,
+    #[serde(default)]
+    pub save_dc_bonus: i16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_max: Option<u8>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Whether a slot level is a spell slot or pact magic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SlotKind {
+    #[default]
+    Spell,
+    Pact,
+}
+
+/// One level of spell slots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpellSlotLevel {
+    pub id: Uuid,
+    #[serde(default)]
+    pub kind: SlotKind,
+    #[serde(default)]
+    pub level: u8,
+    #[serde(default)]
+    pub max: u8,
+    #[serde(default)]
+    pub used: u8,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// One spell.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Spell {
+    pub id: Uuid,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub level: u8,
+    #[serde(default)]
+    pub school: String,
+    #[serde(default)]
+    pub casting_time: String,
+    #[serde(default)]
+    pub range: String,
+    #[serde(default)]
+    pub components: Components,
+    #[serde(default)]
+    pub duration: String,
+    #[serde(default)]
+    pub concentration: bool,
+    #[serde(default)]
+    pub ritual: bool,
+    #[serde(default)]
+    pub prepared: bool,
+    #[serde(default)]
+    pub always_prepared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Uuid>,
+    #[serde(default)]
+    pub attack: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<Ability>,
+    #[serde(default)]
+    pub damage: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// A spell's verbal, somatic and material components.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Components {
+    #[serde(default)]
+    pub verbal: bool,
+    #[serde(default)]
+    pub somatic: bool,
+    #[serde(default)]
+    pub material: String,
+}
+
+/// One inventory item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    pub id: Uuid,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default = "default_quantity")]
+    pub quantity: u32,
+    #[serde(default)]
+    pub weight_lb: f64,
+    #[serde(default)]
+    pub value_gp: f64,
+    #[serde(default)]
+    pub equipped: bool,
+    #[serde(default)]
+    pub attuned: bool,
+    #[serde(default)]
+    pub requires_attunement: bool,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn default_quantity() -> u32 {
+    1
+}
+
+/// The five coin counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Currency {
+    #[serde(default)]
+    pub cp: u64,
+    #[serde(default)]
+    pub sp: u64,
+    #[serde(default)]
+    pub ep: u64,
+    #[serde(default)]
+    pub gp: u64,
+    #[serde(default)]
+    pub pp: u64,
+}
+
+/// A class/species/feat feature.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Feature {
+    pub id: Uuid,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<Uuid>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// A limited-use resource.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Resource {
+    pub id: Uuid,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub max: u32,
+    #[serde(default)]
+    pub used: u32,
+    #[serde(default)]
+    pub reset: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub die: Option<Die>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// A condition, standard or homebrew.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Condition {
+    pub id: Uuid,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhaustion: Option<u8>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub duration: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// The one concentration row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Concentration {
+    #[serde(default)]
+    pub spell: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// What a character shares with the players' card (Phase 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HpDisclosure {
+    #[default]
+    Hidden,
+    Band,
+    Exact,
+}
+
+/// The sharing switches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sharing {
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default)]
+    pub hp: HpDisclosure,
+    #[serde(default)]
+    pub ac: bool,
+    #[serde(default)]
+    pub conditions: bool,
+    #[serde(default)]
+    pub concentration: bool,
+    #[serde(default)]
+    pub initiative: bool,
+}
+
+impl Default for Sharing {
+    fn default() -> Self {
+        Self {
+            shared: false,
+            hp: HpDisclosure::Hidden,
+            ac: false,
+            conditions: false,
+            concentration: false,
+            initiative: false,
+        }
+    }
+}
+
+/// The kind of character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CharacterKind {
+    #[default]
+    Pc,
+    Npc,
+    Monster,
+}
+
+/// How a class casts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CasterKind {
+    #[default]
+    None,
+    Full,
+    Half,
+    Third,
+    Pact,
+}
+
+/// How loaded a character is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Encumbrance {
+    Unencumbered,
+    Encumbered,
+    HeavilyEncumbered,
+    OverCapacity,
+}
+
+/// One thing the editor should warn about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidationIssue {
+    NameEmpty,
+    AbilityOutOfRange(Ability, i16),
+    ClassLevelOutOfRange(Uuid, u8),
+    TotalLevelOverTwenty(u8),
+    NegativeHitPoints,
+    DeathSavesOutOfRange,
+    SpellLevelOutOfRange(Uuid, u8),
+    SlotLevelOutOfRange(Uuid, u8),
+    SlotUsedOverMax(Uuid),
+    PreparedOverLimit(Uuid, usize, usize),
+    TooManyAttuned(usize),
+    NegativeQuantity(Uuid),
+    NegativeWeight(Uuid),
+    ExhaustionOutOfRange(Uuid),
+    MultipleExhaustion,
+    HitDiceMismatch(u8, u8),
+}
+
+impl Character {
+    /// The editor's warnings. Warnings never refuse a load or a save.
+    pub fn validate(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if self.name.trim().is_empty() {
+            issues.push(ValidationIssue::NameEmpty);
+        }
+        for ability in Ability::ALL {
+            let score = self.sheet.abilities.score(ability);
+            if !(1..=30).contains(&score) {
+                issues.push(ValidationIssue::AbilityOutOfRange(ability, score));
+            }
+        }
+        for class in &self.sheet.classes {
+            if class.level > 20 {
+                issues.push(ValidationIssue::ClassLevelOutOfRange(class.id, class.level));
+            }
+        }
+        let total: u32 = self
+            .sheet
+            .classes
+            .iter()
+            .map(|class| class.level as u32)
+            .sum();
+        if total > 20 {
+            issues.push(ValidationIssue::TotalLevelOverTwenty(total.min(255) as u8));
+        }
+        if self.sheet.hit_points.current < 0 || self.sheet.hit_points.temp < 0 {
+            issues.push(ValidationIssue::NegativeHitPoints);
+        }
+        if self.sheet.hit_points.death_saves.successes > 3
+            || self.sheet.hit_points.death_saves.failures > 3
+        {
+            issues.push(ValidationIssue::DeathSavesOutOfRange);
+        }
+        for spell in &self.sheet.spells {
+            if spell.level > 9 {
+                issues.push(ValidationIssue::SpellLevelOutOfRange(spell.id, spell.level));
+            }
+        }
+        for slot in &self.sheet.spell_slots {
+            if slot.level == 0 || slot.level > 9 {
+                issues.push(ValidationIssue::SlotLevelOutOfRange(slot.id, slot.level));
+            }
+            if slot.used > slot.max {
+                issues.push(ValidationIssue::SlotUsedOverMax(slot.id));
+            }
+        }
+        for source in &self.sheet.spellcasting {
+            if let Some(max) = source.prepared_max {
+                let prepared = self.sheet.prepared_count(source);
+                if prepared > max as usize {
+                    issues.push(ValidationIssue::PreparedOverLimit(
+                        source.id,
+                        prepared,
+                        max as usize,
+                    ));
+                }
+            }
+        }
+        if self.sheet.attuned_count() > 3 {
+            issues.push(ValidationIssue::TooManyAttuned(self.sheet.attuned_count()));
+        }
+        for item in &self.sheet.inventory {
+            if item.quantity == 0 && item.weight_lb < 0.0 {
+                issues.push(ValidationIssue::NegativeQuantity(item.id));
+            }
+            if item.weight_lb < 0.0 {
+                issues.push(ValidationIssue::NegativeWeight(item.id));
+            }
+        }
+        let mut exhaustion = 0;
+        for condition in &self.sheet.conditions {
+            if let Some(level) = condition.exhaustion {
+                exhaustion += 1;
+                if !(1..=6).contains(&level) {
+                    issues.push(ValidationIssue::ExhaustionOutOfRange(condition.id));
+                }
+            }
+        }
+        if exhaustion > 1 {
+            issues.push(ValidationIssue::MultipleExhaustion);
+        }
+        let dice: u32 = self
+            .sheet
+            .hit_dice
+            .iter()
+            .map(|pool| pool.total as u32)
+            .sum();
+        if !self.sheet.hit_dice.is_empty() && dice != total {
+            issues.push(ValidationIssue::HitDiceMismatch(
+                dice.min(255) as u8,
+                total.min(255) as u8,
+            ));
+        }
+        issues
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn character() -> Character {
-        Character::new(Uuid::new_v4(), "Rowan")
+    fn fixture() -> Character {
+        let mut character = Character::new(Uuid::new_v4(), "Rowan");
+        character.sheet.classes.push(ClassLevel {
+            id: Uuid::new_v4(),
+            name: "Rogue".to_string(),
+            subclass: String::new(),
+            level: 5,
+            hit_die: Die::D8,
+            caster: CasterKind::None,
+            extra: BTreeMap::new(),
+        });
+        character.sheet.abilities = Abilities {
+            strength: 10,
+            dexterity: 16,
+            constitution: 14,
+            intelligence: 16,
+            wisdom: 14,
+            charisma: 8,
+        };
+        character
     }
 
     #[test]
-    fn a_character_round_trips_through_json() {
-        let mut character = character();
-        character.avatar = Some("characters/avatars/rowan.png".into());
-        character.set_attribute("Level", 4_i64);
-        character.set_attribute("Class", "Rogue");
-        character.set_attribute("AC", 15_i64);
-
-        let body = serde_json::to_string(&character).expect("the character");
-        let parsed: Character = serde_json::from_str(&body).expect("the character back");
-        assert_eq!(parsed, character);
-        assert_eq!(
-            parsed.attribute("Level").unwrap().value.as_number(),
-            Some(4.0)
-        );
-        assert_eq!(
-            parsed.attribute("Class").unwrap().value.as_text(),
-            Some("Rogue")
-        );
-    }
-
-    #[test]
-    fn setting_an_attribute_replaces_in_place() {
-        let mut character = character();
-        character.set_attribute("Level", 4_i64);
-        character.set_attribute("Class", "Rogue");
-        character.set_attribute("Level", 5_i64);
-        assert_eq!(character.attributes.len(), 2);
-        assert_eq!(character.attributes[0].key, "Level");
-        assert_eq!(character.attributes[0].value.as_number(), Some(5.0));
-        assert_eq!(
-            character.remove_attribute("Level").unwrap().as_number(),
-            Some(5.0)
-        );
-        assert!(character.attribute("Level").is_none());
-    }
-
-    #[test]
-    fn an_old_character_file_without_new_fields_still_parses() {
+    fn a_v1_file_loads_and_saves_as_format_two_with_its_attributes() {
         let body = r#"{
             "id": "00000000-0000-0000-0000-000000000001",
             "name": "Old Rowan",
             "attributes": [
-                { "key": "Level", "value": { "type": "number", "value": 3 } }
+                { "key": "Level", "value": { "type": "number", "value": 3 } },
+                { "key": "Class", "value": { "type": "text", "value": "Rogue" } }
             ]
         }"#;
-        let character: Character = serde_json::from_str(body).expect("an old character");
+        let character = Character::from_json(body).unwrap();
+        assert_eq!(character.format, 2);
         assert_eq!(character.name, "Old Rowan");
-        assert_eq!(character.avatar, None);
-        assert_eq!(character.attributes.len(), 1);
+        assert_eq!(character.attributes.len(), 2);
+        assert_eq!(character.sheet, Sheet::default());
+        let round = Character::from_json(&character.to_json()).unwrap();
+        assert_eq!(round, character);
+        assert!(character.to_json().contains("\"format\": 2"));
     }
 
     #[test]
-    fn a_character_token_carries_the_link_the_label_and_the_avatar() {
-        let mut character = character();
-        character.avatar = Some("characters/avatars/rowan.png".into());
-        let token = character.token_at(Uuid::new_v4(), Point::new(70.0, 70.0), TokenSize::ONE);
-        assert_eq!(token.character, Some(character.id));
-        assert_eq!(token.label, "Rowan");
+    fn a_v2_file_round_trips_and_keeps_unknown_fields() {
+        let mut character = fixture();
+        character
+            .extra
+            .insert("plugin".to_string(), serde_json::json!({"kept": true}));
+        character
+            .sheet
+            .extra
+            .insert("homebrew".to_string(), serde_json::json!(7));
+        let mut item = Item {
+            id: Uuid::new_v4(),
+            name: "Rope".to_string(),
+            kind: "gear".to_string(),
+            quantity: 1,
+            weight_lb: 10.0,
+            value_gp: 1.0,
+            equipped: false,
+            attuned: false,
+            requires_attunement: false,
+            location: String::new(),
+            notes: String::new(),
+            extra: BTreeMap::new(),
+        };
+        item.extra
+            .insert("source".to_string(), serde_json::json!("SRD"));
+        character.sheet.inventory.push(item);
+        let round = Character::from_json(&character.to_json()).unwrap();
+        assert_eq!(round, character);
+        assert_eq!(round.extra["plugin"]["kept"], true);
+        assert_eq!(round.sheet.inventory[0].extra["source"], "SRD");
+    }
+
+    #[test]
+    fn a_newer_format_is_refused_and_the_file_is_left_alone() {
+        let error = Character::from_json(
+            r#"{"format": 99, "id": "00000000-0000-0000-0000-000000000001", "name": "X"}"#,
+        )
+        .unwrap_err();
         assert_eq!(
-            token.image.as_ref().map(AssetRef::as_str),
-            Some("characters/avatars/rowan.png")
+            error,
+            CharacterParseError::NewerFormat {
+                found: 99,
+                supported: CHARACTER_FORMAT
+            }
         );
     }
 
     #[test]
-    fn a_character_without_an_avatar_creates_a_plain_labelled_token() {
-        let character = character();
-        let token = character.token_at(Uuid::new_v4(), Point::new(0.0, 0.0), TokenSize::ONE);
-        assert_eq!(token.character, Some(character.id));
-        assert_eq!(token.label, "Rowan");
-        assert_eq!(token.image, None);
+    fn a_missing_format_is_one_and_a_missing_sheet_is_empty() {
+        let character =
+            Character::from_json(r#"{"id": "00000000-0000-0000-0000-000000000001", "name": "X"}"#)
+                .unwrap();
+        assert_eq!(character.format, 2);
+        assert_eq!(character.sheet, Sheet::default());
+    }
+
+    #[test]
+    fn the_computed_values_match_the_document() {
+        let mut character = fixture();
+        let sheet = &mut character.sheet;
+        assert_eq!(sheet.level(), 5);
+        assert_eq!(sheet.proficiency_bonus(), 3);
+        assert_eq!(sheet.ability_modifier(Ability::Dexterity), 3);
+        assert_eq!(sheet.ability_modifier(Ability::Wisdom), 2);
+        assert_eq!(sheet.ability_modifier(Ability::Strength), 0);
+
+        sheet.proficiencies.skills.insert(
+            Skill::Perception,
+            SkillEntry {
+                rank: ProficiencyRank::Proficient,
+                ..Default::default()
+            },
+        );
+        sheet.proficiencies.skills.insert(
+            Skill::Stealth,
+            SkillEntry {
+                rank: ProficiencyRank::Expertise,
+                ..Default::default()
+            },
+        );
+        sheet.proficiencies.saves.insert(
+            Ability::Dexterity,
+            SaveEntry {
+                rank: ProficiencyRank::Proficient,
+                ..Default::default()
+            },
+        );
+        assert_eq!(sheet.skill_bonus(Skill::Perception), 5);
+        assert_eq!(sheet.passive(Skill::Perception), 15);
+        assert_eq!(sheet.skill_bonus(Skill::Stealth), 9);
+        assert_eq!(sheet.passive(Skill::Stealth), 19);
+        assert_eq!(sheet.save_bonus(Ability::Dexterity), 6);
+        assert_eq!(sheet.save_bonus(Ability::Wisdom), 2);
+
+        sheet.armour = Armour {
+            base: 12,
+            add_dexterity: true,
+            bonus: 2,
+            ..Default::default()
+        };
+        assert_eq!(sheet.ac_total(), 17);
+        sheet.armour.dexterity_cap = Some(2);
+        sheet.abilities.dexterity = 18;
+        assert_eq!(sheet.ac_total(), 16);
+        sheet.armour.override_total = Some(20);
+        assert_eq!(sheet.ac_total(), 20);
+        sheet.abilities.dexterity = 16;
+
+        let attack = Attack {
+            id: Uuid::new_v4(),
+            name: "Rapier".to_string(),
+            ability: Ability::Dexterity,
+            proficient: true,
+            magic_bonus: 1,
+            manual_total: None,
+            damage: "1d8 + 3".to_string(),
+            damage_type: "piercing".to_string(),
+            range: "5 ft".to_string(),
+            notes: String::new(),
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(sheet.attack_bonus(&attack), 7);
+
+        let source = Spellcasting {
+            id: Uuid::new_v4(),
+            class: "Wizard".to_string(),
+            ability: Some(Ability::Intelligence),
+            attack_bonus: 0,
+            save_dc_bonus: 0,
+            prepared_max: None,
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(sheet.spell_save_dc(&source), Some(14));
+        assert_eq!(sheet.spell_attack_bonus(&source), Some(6));
+        assert_eq!(
+            sheet.spell_save_dc(&Spellcasting {
+                ability: None,
+                ..source.clone()
+            }),
+            None
+        );
+
+        sheet.initiative.bonus = 1;
+        assert_eq!(sheet.initiative_total(), 4);
+        assert_eq!(sheet.carry_capacity_lb(), 150.0);
+        sheet.currency = Currency {
+            cp: 5,
+            sp: 10,
+            gp: 3,
+            ..Default::default()
+        };
+        assert_eq!(sheet.total_gp(), 4.05);
+        let resource = Resource {
+            id: Uuid::new_v4(),
+            name: "Ki".to_string(),
+            max: 5,
+            used: 2,
+            reset: "short_rest".to_string(),
+            die: None,
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(sheet.resource_left(&resource), 3);
+    }
+
+    #[test]
+    fn damage_healing_and_rests_follow_the_document() {
+        let mut character = fixture();
+        character.sheet.hit_points = HitPoints {
+            max: 24,
+            current: 17,
+            temp: 5,
+            ..Default::default()
+        };
+        character.sheet.hit_points.damage(8);
+        assert_eq!(character.sheet.hit_points.temp, 0);
+        assert_eq!(character.sheet.hit_points.current, 14);
+        character.sheet.hit_points.heal(100);
+        assert_eq!(character.sheet.hit_points.current, 24);
+        character.sheet.hit_points.damage(100);
+        assert_eq!(character.sheet.hit_points.current, 0);
+        assert_eq!(character.sheet.hit_points.band(), "down");
+
+        character.sheet.hit_points.death_saves.successes = 4;
+        character.sheet.hit_points.death_saves.clamp();
+        assert_eq!(character.sheet.hit_points.death_saves.successes, 3);
+        character.sheet.hit_points.current = 24;
+        character.sheet.hit_dice.push(HitDicePool {
+            id: Uuid::new_v4(),
+            die: Die::D8,
+            total: 5,
+            spent: 4,
+            extra: BTreeMap::new(),
+        });
+        character.sheet.spell_slots.push(SpellSlotLevel {
+            id: Uuid::new_v4(),
+            kind: SlotKind::Spell,
+            level: 1,
+            max: 4,
+            used: 3,
+            extra: BTreeMap::new(),
+        });
+        character.sheet.resources.push(Resource {
+            id: Uuid::new_v4(),
+            name: "Ki".to_string(),
+            max: 5,
+            used: 5,
+            reset: "long_rest".to_string(),
+            die: None,
+            extra: BTreeMap::new(),
+        });
+        character.sheet.concentration = Some(Concentration {
+            spell: "Bless".to_string(),
+            note: String::new(),
+        });
+        character.sheet.long_rest();
+        assert_eq!(character.sheet.hit_points.current, 24);
+        assert_eq!(character.sheet.hit_points.temp, 0);
+        assert_eq!(character.sheet.hit_dice[0].spent, 2);
+        assert_eq!(character.sheet.spell_slots[0].used, 0);
+        assert_eq!(character.sheet.resources[0].used, 0);
+        assert!(character.sheet.concentration.is_none());
+        assert_eq!(character.sheet.hit_points.death_saves.successes, 0);
+    }
+
+    #[test]
+    fn a_short_rest_refuses_more_dice_than_are_available() {
+        let mut character = fixture();
+        let pool = Uuid::new_v4();
+        character.sheet.hit_dice.push(HitDicePool {
+            id: pool,
+            die: Die::D8,
+            total: 2,
+            spent: 1,
+            extra: BTreeMap::new(),
+        });
+        assert!(character.sheet.short_rest(&[(pool, 2)], 0).is_err());
+        character.sheet.hit_points.max = 10;
+        character.sheet.hit_points.current = 4;
+        character.sheet.short_rest(&[(pool, 1)], 5).unwrap();
+        assert_eq!(character.sheet.hit_dice[0].spent, 2);
+        assert_eq!(character.sheet.hit_points.current, 9);
+    }
+
+    #[test]
+    fn validation_reports_the_documented_rules() {
+        let mut character = fixture();
+        character.name = String::new();
+        character.sheet.abilities.strength = 42;
+        character.sheet.hit_points.current = -1;
+        character.sheet.hit_points.death_saves.failures = 4;
+        character.sheet.attacks.clear();
+        character.sheet.inventory = vec![Item {
+            id: Uuid::new_v4(),
+            name: "Rope".to_string(),
+            kind: "gear".to_string(),
+            quantity: 1,
+            weight_lb: -1.0,
+            value_gp: 0.0,
+            equipped: false,
+            attuned: false,
+            requires_attunement: false,
+            location: String::new(),
+            notes: String::new(),
+            extra: BTreeMap::new(),
+        }];
+        let issues = character.validate();
+        assert!(issues.contains(&ValidationIssue::NameEmpty));
+        assert!(issues.iter().any(|issue| matches!(
+            issue,
+            ValidationIssue::AbilityOutOfRange(Ability::Strength, 42)
+        )));
+        assert!(issues.contains(&ValidationIssue::NegativeHitPoints));
+        assert!(issues.contains(&ValidationIssue::DeathSavesOutOfRange));
+        assert!(issues
+            .iter()
+            .any(|issue| matches!(issue, ValidationIssue::NegativeWeight(_))));
     }
 }
