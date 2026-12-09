@@ -70,6 +70,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use markdown::mdast::Node;
 use markdown::ParseOptions;
@@ -122,6 +123,21 @@ pub enum NoteError {
         first: PathBuf,
         second: PathBuf,
     },
+    #[error("{path} changed on disk since it was read")]
+    ChangedOnDisk { path: PathBuf },
+    #[error("the campaign folder {path} is gone")]
+    FolderGone { path: PathBuf },
+}
+
+/// What a note file looked like when it was read.
+///
+/// The editor captures this at load and compares it before every write, so a
+/// file changed in another editor is not overwritten. The check is not atomic
+/// with the rename; that residual race is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteStamp {
+    pub modified: Option<SystemTime>,
+    pub len: u64,
 }
 
 /// A note file that could not be parsed.
@@ -604,6 +620,308 @@ impl NoteIndex {
     }
 }
 
+/// Derive the reader's render source from a note body.
+///
+/// The body is stored exactly as written; this view rewrites the campaign's
+/// reference grammar into private `pw:` links and leaves everything else,
+/// including unresolved references and code, alone. The result is never
+/// written back to the file.
+pub fn render_source(body: &str, index: &NoteIndex, note: &NoteEntry) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut fence: Option<&'static str> = None;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence {
+            out.push_str(line);
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fence = Some("```");
+            out.push_str(line);
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence = Some("~~~");
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&rewrite_line(line, index, note));
+    }
+    out
+}
+
+fn rewrite_line(line: &str, index: &NoteIndex, note: &NoteEntry) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut position = 0;
+    while position < bytes.len() {
+        // A code span is copied exactly and never rewritten.
+        if bytes[position] == b'`' {
+            let start = position;
+            let mut ticks = 0;
+            while position < bytes.len() && bytes[position] == b'`' {
+                ticks += 1;
+                position += 1;
+            }
+            let mut end = None;
+            let mut probe = position;
+            while probe < bytes.len() {
+                if bytes[probe] == b'`' {
+                    let mut run = 0;
+                    let mut cursor = probe;
+                    while cursor < bytes.len() && bytes[cursor] == b'`' {
+                        run += 1;
+                        cursor += 1;
+                    }
+                    if run == ticks {
+                        end = Some(cursor);
+                        break;
+                    }
+                    probe = cursor;
+                } else {
+                    probe += 1;
+                }
+            }
+            match end {
+                Some(end) => {
+                    out.push_str(&line[start..end]);
+                    position = end;
+                }
+                None => {
+                    out.push_str(&line[start..]);
+                    break;
+                }
+            }
+            continue;
+        }
+        let embed =
+            bytes[position] == b'!' && position + 1 < bytes.len() && bytes[position + 1] == b'[';
+        let bracket = if embed { position + 1 } else { position };
+        if bytes[bracket] == b'[' {
+            if position + 1 < bytes.len() && bytes[position + 1] == b'[' {
+                if let Some((end, inner)) = wikilink_at(line, position) {
+                    if let Some(replacement) = rewrite_wikilink(inner, embed, index, note) {
+                        out.push_str(&replacement);
+                    } else {
+                        out.push_str(&line[position..end]);
+                    }
+                    position = end;
+                    continue;
+                }
+            } else if let Some((end, text, url)) = markdown_link_at(line, position) {
+                if let Some(replacement) = rewrite_markdown_link(text, url, index, note, embed) {
+                    out.push_str(&replacement);
+                } else {
+                    out.push_str(&line[position..end]);
+                }
+                position = end;
+                continue;
+            }
+        }
+        let ch = line[position..].chars().next().expect("a character");
+        out.push(ch);
+        position += ch.len_utf8();
+    }
+    out
+}
+
+fn wikilink_at(line: &str, position: usize) -> Option<(usize, &str)> {
+    let start = if line[position..].starts_with("![[") {
+        position + 3
+    } else if line[position..].starts_with("[[") {
+        position + 2
+    } else {
+        return None;
+    };
+    let end = line[start..].find("]]")? + start;
+    Some((end + 2, &line[start..end]))
+}
+
+fn markdown_link_at(line: &str, position: usize) -> Option<(usize, &str, &str)> {
+    let start = if line[position..].starts_with("![") {
+        position + 2
+    } else if line[position..].starts_with('[') {
+        position + 1
+    } else {
+        return None;
+    };
+    let close = line[start..].find(']')? + start;
+    if !line[close..].starts_with("](") {
+        return None;
+    }
+    let url_start = close + 2;
+    let url_end = line[url_start..].find(')')? + url_start;
+    Some((url_end + 1, &line[start..close], &line[url_start..url_end]))
+}
+
+fn rewrite_wikilink(
+    inner: &str,
+    embed: bool,
+    index: &NoteIndex,
+    note: &NoteEntry,
+) -> Option<String> {
+    let inner = inner.trim();
+    if inner.contains(['\n', '[', ']']) {
+        return None;
+    }
+    let (target, alias) = match inner.split_once('|') {
+        Some((target, alias)) => (target.trim(), Some(alias.trim())),
+        None => (inner, None),
+    };
+    let (target, heading) = match target.split_once('#') {
+        Some((target, heading)) => (target.trim(), Some(heading.trim())),
+        None => (target, None),
+    };
+    let alias = alias.filter(|alias| !alias.is_empty());
+    let heading = heading.filter(|heading| !heading.is_empty());
+    let (kind, lookup) = if let Some(rest) = target.strip_prefix(MAP_PREFIX) {
+        (LinkKind::Map, rest.trim())
+    } else if let Some(rest) = target.strip_prefix(CHARACTER_PREFIX) {
+        (LinkKind::Character, rest.trim())
+    } else {
+        (LinkKind::Note, target)
+    };
+    let link = note.links.iter().find(|link| {
+        (kind == LinkKind::Note || link.kind == kind)
+            && link.embed == embed
+            && link.target == lookup
+            && link.alias.as_deref() == alias
+            && link.heading.as_deref() == heading
+    })?;
+    render_resolved(link, lookup, alias, heading, index, false)
+}
+
+fn rewrite_markdown_link(
+    text: &str,
+    url: &str,
+    index: &NoteIndex,
+    note: &NoteEntry,
+    embed: bool,
+) -> Option<String> {
+    if is_external_url(url) {
+        return None;
+    }
+    let decoded = percent_decode(url);
+    let (target, heading) = match decoded.split_once('#') {
+        Some((target, heading)) => (target, Some(heading)),
+        None => (decoded.as_str(), None),
+    };
+    let link = note.links.iter().find(|link| {
+        link.embed == embed
+            && link.target == target
+            && link.heading.as_deref() == heading
+            && link.kind != LinkKind::External
+    })?;
+    render_resolved(link, text, None, heading, index, true)
+}
+
+fn render_resolved(
+    link: &OutgoingLink,
+    written: &str,
+    alias: Option<&str>,
+    heading: Option<&str>,
+    index: &NoteIndex,
+    _markdown: bool,
+) -> Option<String> {
+    let resolved = link.resolved.as_ref()?;
+    let (display, url) = match resolved {
+        ResolvedLink::Note { id } => {
+            let title = index
+                .note(*id)
+                .map(|entry| entry.note.title.clone())
+                .unwrap_or_else(|| written.to_string());
+            let display = alias
+                .map(str::to_string)
+                .or_else(|| {
+                    heading.map(|heading| {
+                        if written.is_empty() {
+                            heading.to_string()
+                        } else {
+                            format!("{written} › {heading}")
+                        }
+                    })
+                })
+                .unwrap_or_else(|| {
+                    if written.is_empty() {
+                        title.clone()
+                    } else {
+                        written.to_string()
+                    }
+                });
+            let mut url = format!("pw:note/{id}");
+            if let Some(heading) = heading {
+                url.push('#');
+                url.push_str(&slugify(heading));
+            }
+            (display, url)
+        }
+        ResolvedLink::Map { path } => {
+            let display = written.trim_start_matches(MAP_PREFIX).trim().to_string();
+            let relative = path
+                .strip_prefix(&index.campaign)
+                .map(|path| path.to_path_buf())
+                .unwrap_or_else(|_| path.clone());
+            (
+                display,
+                format!(
+                    "pw:map/{}",
+                    percent_encode_path(&relative.to_string_lossy())
+                ),
+            )
+        }
+        ResolvedLink::Character { id, name } => (
+            if written.is_empty() {
+                name.clone()
+            } else {
+                written.to_string()
+            },
+            format!("pw:character/{id}"),
+        ),
+        ResolvedLink::Attachment { path } => {
+            let display = alias
+                .map(str::to_string)
+                .unwrap_or_else(|| written.to_string());
+            let relative = path
+                .strip_prefix(&index.campaign)
+                .map(|path| path.to_path_buf())
+                .unwrap_or_else(|_| path.clone());
+            (
+                display,
+                format!(
+                    "pw:attachment/{}",
+                    percent_encode_path(&relative.to_string_lossy())
+                ),
+            )
+        }
+        ResolvedLink::External => return None,
+    };
+    if link.embed {
+        if matches!(resolved, ResolvedLink::Attachment { .. }) {
+            return Some(format!("![{display}]({url})"));
+        }
+        // A transclusion of a note is a link to it in Phase 1.
+        return Some(format!("[{display}]({url})"));
+    }
+    Some(format!("[{display}]({url})"))
+}
+
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.as_bytes() {
+        let keep =
+            byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~' | b'/');
+        if keep {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// A campaign's notes, and the operations an editor and the vault importer
 /// need.
 #[derive(Debug, Clone)]
@@ -677,11 +995,43 @@ impl NoteStore {
                 source,
             }
         })?;
+        let stamp = stamp_for(&path)?;
         Ok(LoadedNote {
             note,
             path,
             relative_path,
+            stamp,
         })
+    }
+
+    /// The file's `(mtime, len)`, for the editor's conflict check.
+    pub fn stamp(&self, relative_path: &str) -> Result<NoteStamp, NoteError> {
+        let relative_path = checked_relative(relative_path).map_err(|reason| NoteError::Read {
+            path: self.notes_dir.join(relative_path),
+            reason,
+        })?;
+        stamp_for(&self.notes_dir.join(relative_path))
+    }
+
+    /// Write a note only when the file is still the one that was read.
+    ///
+    /// A file changed in another editor, or removed, returns
+    /// [`NoteError::ChangedOnDisk`] and is left alone.
+    pub fn save_checked(
+        &self,
+        relative_path: &str,
+        note: &Note,
+        expected: NoteStamp,
+    ) -> Result<PathBuf, NoteError> {
+        let relative_path = checked_relative(relative_path).map_err(|reason| NoteError::Write {
+            path: self.notes_dir.join(relative_path),
+            reason,
+        })?;
+        let path = self.notes_dir.join(&relative_path);
+        match stamp_for(&path) {
+            Ok(current) if current == expected => self.save(&relative_path, note),
+            _ => Err(NoteError::ChangedOnDisk { path }),
+        }
     }
 
     /// Write a note to `relative_path`, creating the directory if needed.
@@ -694,6 +1044,11 @@ impl NoteStore {
             reason,
         })?;
         let path = self.notes_dir.join(&relative_path);
+        if !self.campaign.is_dir() {
+            return Err(NoteError::FolderGone {
+                path: self.campaign.clone(),
+            });
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| NoteError::Write {
                 path: path.clone(),
@@ -714,10 +1069,12 @@ impl NoteStore {
         let note = Note::new(title, body);
         let relative_path = self.free_note_path(title);
         let path = self.save(&relative_path, &note)?;
+        let stamp = stamp_for(&path)?;
         Ok(LoadedNote {
             note,
             path,
             relative_path,
+            stamp,
         })
     }
 
@@ -740,6 +1097,19 @@ pub struct LoadedNote {
     pub note: Note,
     pub path: PathBuf,
     pub relative_path: String,
+    /// The file's `(mtime, len)` when it was read.
+    pub stamp: NoteStamp,
+}
+
+fn stamp_for(path: &Path) -> Result<NoteStamp, NoteError> {
+    let metadata = std::fs::metadata(path).map_err(|error| NoteError::Read {
+        path: path.to_path_buf(),
+        reason: error.to_string(),
+    })?;
+    Ok(NoteStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
 }
 
 /// The id a note gets when its frontmatter has none.
@@ -1975,6 +2345,143 @@ mod tests {
             .collect();
         assert_eq!(texts, vec!["One", "Two Words", "Three"]);
         assert_eq!(analysis.headings[1].slug, "two-words");
+    }
+
+    fn note_campaign(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "planeweaver-notes-{}-{name}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(directory.join("notes/attachments")).unwrap();
+        std::fs::create_dir_all(directory.join("maps")).unwrap();
+        std::fs::create_dir_all(directory.join("characters")).unwrap();
+        std::fs::write(directory.join("maps/Keep.png"), b"map").unwrap();
+        std::fs::write(directory.join("notes/attachments/keep-plan.png"), b"png").unwrap();
+        let character = pw_core::character::Character::new(Uuid::new_v4(), "Rowan");
+        std::fs::write(
+            directory
+                .join("characters")
+                .join(format!("{}.json", character.id)),
+            character.to_json(),
+        )
+        .unwrap();
+        directory
+    }
+
+    #[test]
+    fn the_reader_rewrites_the_reference_grammar_and_leaves_code_alone() {
+        let directory = note_campaign("render");
+        std::fs::write(
+            directory.join("notes/The Keep.md"),
+            "---\nid: 0d9f5c2e-3d6a-5c1e-8b0d-8f5a2c6e9b11\ntitle: The Keep\n---\n\n# The Keep\n\n## The stair\n",
+        )
+        .unwrap();
+        let source = "[[The Keep]] [[The Keep|the gate]] [[The Keep#The stair]]\n![[The Keep]]\n![[keep-plan.png]] ![](attachments/keep-plan.png)\n[[map:Keep]] [[character:Rowan]]\n[text](../The%20Keep.md#The%20stair)\n[web](https://example.com)\n[[Missing]]\n`[[The Keep]]`\n```\n[[The Keep]]\n```\n";
+        std::fs::write(directory.join("notes/Hall.md"), source).unwrap();
+        let store = NoteStore::new(&directory);
+        let index = store.index();
+        let hall = index
+            .notes
+            .iter()
+            .find(|entry| entry.note.title == "Hall")
+            .expect("Hall");
+        let rendered = render_source(&hall.note.body, &index, hall);
+
+        assert!(rendered.contains("pw:note/0d9f5c2e-3d6a-5c1e-8b0d-8f5a2c6e9b11"));
+        assert!(rendered.contains("[the gate](pw:note/"));
+        assert!(rendered.contains("[The Keep › The stair](pw:note/"));
+        assert!(rendered.contains("pw:map/maps/Keep.png"));
+        assert!(rendered.contains("pw:character/"));
+        assert!(rendered.contains("pw:attachment/notes/attachments/keep-plan.png"));
+        assert!(rendered.contains("![keep-plan.png](pw:attachment/"));
+        assert!(rendered.contains("[web](https://example.com)"));
+        assert!(rendered.contains("[[Missing]]"), "unresolved stays literal");
+        assert!(rendered.contains("`[[The Keep]]`"), "inline code stays");
+        assert!(rendered.contains("```\n[[The Keep]]\n```"), "a fence stays");
+        assert!(!rendered.contains("pw:note/`"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_checked_save_refuses_a_file_changed_on_disk() {
+        let directory = note_campaign("conflict");
+        let store = NoteStore::new(&directory);
+        let loaded = store.create("Keep", "old\n").unwrap();
+        let mut note = loaded.note.clone();
+        note.body = "new\n".to_string();
+        std::fs::write(&loaded.path, "changed elsewhere\n").unwrap();
+        let error = store
+            .save_checked(&loaded.relative_path, &note, loaded.stamp)
+            .unwrap_err();
+        assert!(matches!(error, NoteError::ChangedOnDisk { .. }));
+        assert_eq!(
+            std::fs::read_to_string(&loaded.path).unwrap(),
+            "changed elsewhere\n"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_read_only_notes_directory_reports_write_and_keeps_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = note_campaign("readonly");
+        let store = NoteStore::new(&directory);
+        let loaded = store.create("Keep", "old\n").unwrap();
+        let notes = directory.join("notes");
+        let mut permissions = std::fs::metadata(&notes).unwrap().permissions();
+        permissions.set_mode(0o555);
+        std::fs::set_permissions(&notes, permissions).unwrap();
+        let mut note = loaded.note.clone();
+        note.body = "new\n".to_string();
+        let error = store
+            .save_checked(&loaded.relative_path, &note, loaded.stamp)
+            .unwrap_err();
+        assert!(matches!(error, NoteError::Write { .. }));
+        assert!(std::fs::read_to_string(&loaded.path)
+            .unwrap()
+            .contains("old\n"));
+        let mut permissions = std::fs::metadata(&notes).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&notes, permissions).unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_hundred_kilobyte_body_and_nested_frontmatter_round_trip() {
+        let directory = note_campaign("large");
+        let store = NoteStore::new(&directory);
+        let mut note = Note::new("Large", "x".repeat(100_000));
+        note.frontmatter.set(
+            "owner",
+            Value::Mapping({
+                let mut map = serde_yaml::Mapping::new();
+                map.insert(
+                    Value::String("name".to_string()),
+                    Value::String("Rowan".to_string()),
+                );
+                map.insert(Value::String("level".to_string()), Value::Number(4.into()));
+                map
+            }),
+        );
+        let path = store.save("Large.md", &note).unwrap();
+        let loaded = store.load("Large.md").unwrap();
+        assert_eq!(loaded.note.body.len(), 100_000);
+        assert_eq!(
+            loaded
+                .note
+                .frontmatter
+                .get("owner")
+                .and_then(|owner| owner.get("level"))
+                .and_then(Value::as_i64),
+            Some(4)
+        );
+        assert!(path.is_file());
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
