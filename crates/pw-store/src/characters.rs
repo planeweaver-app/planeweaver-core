@@ -225,11 +225,8 @@ impl CharacterStore {
             }
         }
         index.characters.sort_by(|left, right| {
-            let place = |entry: &CharacterEntry| {
-                order
-                    .iter()
-                    .position(|key| *key == entry.relative)
-            };
+            let place =
+                |entry: &CharacterEntry| order.iter().position(|key| *key == entry.relative);
             match (place(left), place(right)) {
                 (Some(left), Some(right)) => left.cmp(&right),
                 (Some(_), None) => std::cmp::Ordering::Less,
@@ -412,7 +409,10 @@ impl CharacterStore {
             if destination.exists() {
                 return Err(CharacterError::FolderNotEmpty {
                     path: directory,
-                    reason: format!("{} is already at the top level", file_name.to_string_lossy()),
+                    reason: format!(
+                        "{} is already at the top level",
+                        file_name.to_string_lossy()
+                    ),
                 });
             }
             std::fs::rename(&path, &destination).map_err(|error| CharacterError::Move {
@@ -431,12 +431,15 @@ impl CharacterStore {
     /// Move one character one place earlier or later in the display order.
     pub fn move_in_order(&self, id: Uuid, delta: isize) -> Result<bool, CharacterError> {
         let index = self.scan();
-        let Some(current) = index.characters.iter().position(|entry| entry.character.id == id)
+        let Some(current) = index
+            .characters
+            .iter()
+            .position(|entry| entry.character.id == id)
         else {
             return Err(CharacterError::NotFound(id));
         };
-        let target = (current as isize + delta).clamp(0, index.characters.len() as isize - 1)
-            as usize;
+        let target =
+            (current as isize + delta).clamp(0, index.characters.len() as isize - 1) as usize;
         if target == current {
             return Ok(false);
         }
@@ -483,11 +486,12 @@ impl CharacterStore {
                 reason: error.to_string(),
             })?;
         }
-        let body = serde_json::to_string_pretty(&Order { version: 1, order })
-            .map_err(|error| CharacterError::Write {
+        let body = serde_json::to_string_pretty(&Order { version: 1, order }).map_err(|error| {
+            CharacterError::Write {
                 path: path.clone(),
                 reason: error.to_string(),
-            })?;
+            }
+        })?;
         atomic_write(&path, body.as_bytes()).map_err(|error| CharacterError::Write {
             path,
             reason: error.to_string(),
@@ -975,11 +979,20 @@ mod tests {
         let b = store.create("B").unwrap();
         store.create_folder("Ruins").unwrap();
         let moved = store.move_to_folder(b.id, Some("Ruins")).unwrap();
-        assert_eq!(moved, store.characters_dir().join("Ruins").join(format!("{}.json", b.id)));
+        assert_eq!(
+            moved,
+            store
+                .characters_dir()
+                .join("Ruins")
+                .join(format!("{}.json", b.id))
+        );
         let index = store.scan();
         assert_eq!(index.folders, vec!["Ruins"]);
         assert_eq!(index.characters.len(), 2);
-        assert_eq!(index.character(b.id).unwrap().folder.as_deref(), Some("Ruins"));
+        assert_eq!(
+            index.character(b.id).unwrap().folder.as_deref(),
+            Some("Ruins")
+        );
         assert_eq!(index.character(a.id).unwrap().folder, None);
         assert_eq!(store.load(b.id).unwrap().name(), "B");
 
@@ -987,7 +1000,11 @@ mod tests {
         let mut b = store.load(b.id).unwrap();
         b.set_name("B the Second");
         store.save(&b).unwrap();
-        assert!(store.characters_dir().join("Ruins").join(format!("{}.json", b.id)).is_file());
+        assert!(store
+            .characters_dir()
+            .join("Ruins")
+            .join(format!("{}.json", b.id))
+            .is_file());
         assert!(!store.path_for(b.id).is_file());
 
         let back = store.move_to_folder(b.id, None).unwrap();
@@ -1034,7 +1051,7 @@ mod tests {
         let temp = TempDir::new("category-order");
         let store = CharacterStore::new(&temp.0);
         let a = store.create("A").unwrap();
-        let b = store.create("B").unwrap();
+        let _b = store.create("B").unwrap();
         let c = store.create("C").unwrap();
         assert!(store.move_in_order(c.id, -1).unwrap());
         let names: Vec<String> = store
