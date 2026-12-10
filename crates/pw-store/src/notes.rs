@@ -3326,6 +3326,48 @@ mod tests {
     }
 
     #[test]
+    fn two_readers_of_one_note_and_the_second_write_is_told() {
+        let directory = note_campaign("two-writers");
+        let store = NoteStore::new(&directory);
+        store
+            .save(
+                "Keep.md",
+                &Note::new(
+                    "Keep",
+                    "---\nid: 0d9f5c2e-3d6a-5c1e-8b0d-8f5a2c6e9b11\ntitle: Keep\n---\n\noriginal\n",
+                ),
+            )
+            .unwrap();
+        let first = store.load("Keep.md").unwrap();
+        let second = store.load("Keep.md").unwrap();
+        assert_eq!(first.stamp, second.stamp, "both read the same file");
+
+        let mut a = first.note.clone();
+        a.body = "written by the first window\n".to_string();
+        store
+            .save_checked(&first.relative_path, &a, first.stamp)
+            .unwrap();
+
+        let mut b = second.note.clone();
+        b.body = "written by the second window\n".to_string();
+        let error = store
+            .save_checked(&second.relative_path, &b, second.stamp)
+            .unwrap_err();
+        assert!(matches!(error, NoteError::ChangedOnDisk { .. }));
+        let on_disk = std::fs::read_to_string(directory.join("notes/Keep.md")).unwrap();
+        assert!(on_disk.contains("written by the first window"));
+        assert!(
+            !on_disk.contains("second window"),
+            "nothing was overwritten"
+        );
+        assert_eq!(
+            b.body, "written by the second window\n",
+            "the loser keeps its buffer"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn a_folder_delete_refuses_the_notes_root() {
         let directory = note_campaign("delete-root");
         let store = NoteStore::new(&directory);
