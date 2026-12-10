@@ -78,7 +78,9 @@ use serde_yaml::{Mapping, Value};
 use uuid::Uuid;
 
 use crate::characters::CharacterStore;
-use crate::library::{is_image_path, Campaign};
+use crate::library::{
+    is_image_path, read_order_at, validate_folder_name_with, write_order_at, Campaign,
+};
 
 /// The directory that holds a campaign's notes.
 pub const NOTES_DIR: &str = "notes";
@@ -97,6 +99,19 @@ pub const FRONTMATTER_MAPS: &str = "maps";
 
 /// The frontmatter field that attaches a note to one or more characters.
 pub const FRONTMATTER_CHARACTERS: &str = "characters";
+
+/// The file, inside the campaign's metadata, that records the notes order.
+///
+/// The shape is the maps' own `order.json`: a version and a list of keys
+/// relative to `notes/`. The scan still reads the folders from disk, so this
+/// preference can never hide a note; it only says what to show first.
+pub const NOTE_ORDER_FILE: &str = "notes-order.json";
+
+/// Folder names a note may not use, because the store already means them.
+///
+/// `attachments` is where a note's files conventionally live, so a note folder
+/// with that name would make every relative attachment ambiguous.
+pub const RESERVED_NOTE_FOLDERS: &[&str] = &[ATTACHMENTS_DIR];
 
 /// The prefix that makes a wikilink a map reference.
 pub const MAP_PREFIX: &str = "map:";
@@ -127,6 +142,16 @@ pub enum NoteError {
     ChangedOnDisk { path: PathBuf },
     #[error("the campaign folder {path} is gone")]
     FolderGone { path: PathBuf },
+    #[error("{path} already exists")]
+    Exists { path: PathBuf },
+    #[error("{name:?} is not a usable note folder: {reason}")]
+    InvalidFolder { name: String, reason: String },
+    #[error("{path} is not a note folder")]
+    NotAFolder { path: PathBuf },
+    #[error("{path} could not be moved: {reason}")]
+    Move { path: PathBuf, reason: String },
+    #[error("{path} still holds {reason}; nothing was deleted")]
+    FolderNotEmpty { path: PathBuf, reason: String },
 }
 
 /// What a note file looked like when it was read.
@@ -548,6 +573,12 @@ pub struct NoteIndex {
     pub errors: Vec<NoteError>,
     /// Every non-note file under `notes/`, campaign-relative.
     pub attachments: Vec<String>,
+    /// Every folder under `notes/`, relative and `/`-separated, sorted.
+    ///
+    /// The root `attachments` directory is not a note folder and is not
+    /// listed; neither is a dot directory or a symlink. An empty folder is
+    /// listed: it is a place the DM made and a drop target.
+    pub folders: Vec<String>,
 }
 
 impl NoteIndex {
@@ -1069,10 +1100,26 @@ impl NoteStore {
 
     /// Create a note with a fresh id and a free file name.
     pub fn create(&self, title: &str, body: &str) -> Result<LoadedNote, NoteError> {
+        self.create_in(None, title, body)
+    }
+
+    /// Create a note in a folder, or at the top of `notes/`.
+    ///
+    /// The folder has to exist: a note is not a reason to create a directory
+    /// behind the DM's back. The file name is free in that folder, and the
+    /// note's id is pinned in its frontmatter, so moving it later cannot
+    /// change what links point at.
+    pub fn create_in(
+        &self,
+        folder: Option<&str>,
+        title: &str,
+        body: &str,
+    ) -> Result<LoadedNote, NoteError> {
+        let folder = self.existing_folder(folder)?;
         let title = title.trim();
         let title = if title.is_empty() { "Untitled" } else { title };
         let note = Note::new(title, body);
-        let relative_path = self.free_note_path(title);
+        let relative_path = self.free_note_path_in(folder.as_deref(), title);
         let path = self.save(&relative_path, &note)?;
         let stamp = stamp_for(&path)?;
         Ok(LoadedNote {
@@ -1085,15 +1132,437 @@ impl NoteStore {
 
     /// A free `<slug>.md` name under `notes/`, without creating anything.
     pub fn free_note_path(&self, title: &str) -> String {
-        let slug = slug_for_file_name(title);
-        let mut candidate = format!("{slug}.md");
-        let mut number = 2_u64;
-        while self.notes_dir.join(&candidate).exists() {
-            candidate = format!("{slug} ({number}).md");
-            number += 1;
-        }
-        candidate
+        self.free_note_path_in(None, title)
     }
+
+    /// A free `<slug>.md` name inside a folder, relative to `notes/`.
+    pub fn free_note_path_in(&self, folder: Option<&str>, title: &str) -> String {
+        let folder = folder
+            .map(str::trim)
+            .map(|folder| folder.trim_matches('/'))
+            .filter(|folder| !folder.is_empty());
+        let directory = match folder {
+            Some(folder) => self.notes_dir.join(folder),
+            None => self.notes_dir.clone(),
+        };
+        let name = free_note_name(&directory, title);
+        match folder {
+            Some(folder) => format!("{folder}/{name}"),
+            None => name,
+        }
+    }
+
+    /// Every folder under `notes/`, relative and `/`-separated, sorted.
+    pub fn folders(&self) -> Vec<String> {
+        collect_note_folders(&self.notes_dir)
+    }
+
+    /// The order recorded in the campaign's notes preference.
+    pub fn order(&self) -> Vec<String> {
+        read_order_at(&self.campaign, NOTE_ORDER_FILE)
+    }
+
+    /// Replace the notes order.
+    ///
+    /// Keys are note paths relative to `notes/`; a note the list does not
+    /// name keeps its place after the named ones, in the scan's own order.
+    pub fn set_order(&self, order: &[String]) -> Result<(), NoteError> {
+        write_order_at(&self.campaign, NOTE_ORDER_FILE, order).map_err(|error| NoteError::Write {
+            path: self
+                .campaign
+                .join(crate::library::CAMPAIGN_META_DIR)
+                .join(NOTE_ORDER_FILE),
+            reason: error.to_string(),
+        })
+    }
+
+    /// Create a folder under `notes/`, or inside an existing one.
+    ///
+    /// Every path component is checked with the maps' folder rule, and
+    /// `attachments` is reserved because that is where a note's files live.
+    /// A folder that already exists is refused rather than reused.
+    pub fn create_folder(&self, relative_dir: &str) -> Result<String, NoteError> {
+        let relative = validate_note_folder_path(relative_dir)?;
+        if relative.as_os_str().is_empty() {
+            return Err(NoteError::InvalidFolder {
+                name: relative_dir.to_string(),
+                reason: "the notes directory itself is not a folder to create".to_string(),
+            });
+        }
+        let directory = self.notes_dir.join(&relative);
+        if directory.exists() {
+            return Err(NoteError::Exists { path: directory });
+        }
+        std::fs::create_dir_all(&directory).map_err(|error| NoteError::Write {
+            path: directory.clone(),
+            reason: error.to_string(),
+        })?;
+        Ok(path_to_posix(&relative))
+    }
+
+    /// Delete a folder by moving everything in it up one level.
+    ///
+    /// A note is never deleted with its folder. Notes are pinned first (a
+    /// note without an `id:` would otherwise change its derived id when its
+    /// path changes), then moved; attachments and subfolders move with them,
+    /// so a link between two things in the same folder keeps resolving. A
+    /// name already taken in the parent gets a free one, `(2)` and up.
+    ///
+    /// Returns how many notes moved. The folder is removed only when it is
+    /// empty afterwards; anything that could not be moved is reported and the
+    /// folder stays.
+    pub fn delete_folder(&self, relative_dir: &str) -> Result<usize, NoteError> {
+        let relative = validate_note_folder_path(relative_dir)?;
+        if relative.as_os_str().is_empty() {
+            return Err(NoteError::InvalidFolder {
+                name: String::new(),
+                reason: "the notes directory itself cannot be deleted".to_string(),
+            });
+        }
+        let directory = self.notes_dir.join(&relative);
+        if !directory.is_dir() {
+            return Err(NoteError::NotAFolder { path: directory });
+        }
+        let parent_relative = relative
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(PathBuf::new);
+        let parent = self.notes_dir.join(&parent_relative);
+        let entries = std::fs::read_dir(&directory).map_err(|error| NoteError::Read {
+            path: directory.clone(),
+            reason: error.to_string(),
+        })?;
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        children.sort();
+
+        let mut moved_notes = 0usize;
+        let mut note_keys: Vec<(String, String)> = Vec::new();
+        let mut folder_keys: Vec<(String, String)> = Vec::new();
+        for child in children {
+            let name = child
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let Ok(file_type) =
+                std::fs::symlink_metadata(&child).map(|metadata| metadata.file_type())
+            else {
+                continue;
+            };
+            let destination = parent.join(free_name_in(&parent, &name));
+            if file_type.is_dir() {
+                let notes_inside = count_notes_in(&child);
+                std::fs::rename(&child, &destination).map_err(|error| NoteError::Move {
+                    path: child.clone(),
+                    reason: error.to_string(),
+                })?;
+                moved_notes += notes_inside;
+                let old_prefix = format!("{}/", path_to_posix(&relative.join(&name)));
+                let new_prefix = format!(
+                    "{}/",
+                    path_to_posix(
+                        &parent_relative.join(destination.file_name().unwrap_or_default())
+                    )
+                );
+                folder_keys.push((old_prefix, new_prefix));
+            } else {
+                let old_relative = path_to_posix(&relative.join(&name));
+                if is_markdown_file(&child) {
+                    let loaded = self.load(&old_relative)?;
+                    if !loaded.note.had_frontmatter_id() {
+                        let mut note = loaded.note.clone();
+                        note.frontmatter.set(
+                            FRONTMATTER_ID,
+                            serde_yaml::Value::String(note.id.to_string()),
+                        );
+                        self.save(&old_relative, &note)?;
+                    }
+                    moved_notes += 1;
+                    let new_relative = path_to_posix(
+                        &parent_relative.join(destination.file_name().unwrap_or_default()),
+                    );
+                    note_keys.push((old_relative, new_relative));
+                }
+                std::fs::rename(&child, &destination).map_err(|error| NoteError::Move {
+                    path: child.clone(),
+                    reason: error.to_string(),
+                })?;
+            }
+        }
+        std::fs::remove_dir(&directory).map_err(|error| NoteError::FolderNotEmpty {
+            path: directory.clone(),
+            reason: error.to_string(),
+        })?;
+
+        let mut order = self.order();
+        for key in &mut order {
+            if let Some((_, new)) = note_keys.iter().find(|(old, _)| old == key) {
+                *key = new.clone();
+                continue;
+            }
+            for (old_prefix, new_prefix) in &folder_keys {
+                if let Some(rest) = key.strip_prefix(old_prefix) {
+                    *key = format!("{new_prefix}{rest}");
+                    break;
+                }
+            }
+        }
+        let _ = self.set_order(&order);
+        Ok(moved_notes)
+    }
+
+    /// Move a note into a folder, or back to the top of `notes/`.
+    ///
+    /// The file keeps its name and the note keeps its id: a note without an
+    /// `id:` gets one written before the move, because its derived id is the
+    /// old path. The body is never rewritten. A destination that already
+    /// holds that name is refused, never overwritten.
+    pub fn move_note(
+        &self,
+        relative_path: &str,
+        folder: Option<&str>,
+    ) -> Result<LoadedNote, NoteError> {
+        let source_relative =
+            checked_relative(relative_path).map_err(|reason| NoteError::Move {
+                path: self.notes_dir.join(relative_path),
+                reason,
+            })?;
+        let folder = self.existing_folder(folder)?;
+        let name = Path::new(&source_relative)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let destination = match folder {
+            Some(folder) => format!("{folder}/{name}"),
+            None => name,
+        };
+        self.move_note_to(&source_relative, &destination)
+    }
+
+    /// Move a note to a chosen path under `notes/`, renaming the file when
+    /// the name changed.
+    ///
+    /// This is what the internal file picker writes: the whole relative path,
+    /// not only the folder. The same rules hold: the destination folder has to
+    /// exist, a taken name is refused, and the note's id is pinned before the
+    /// path changes so links to it keep resolving.
+    ///
+    /// A failed order write does not undo the move: the note is where the DM
+    /// put it, and the preference falls back to the scan's own order.
+    pub fn move_note_to(
+        &self,
+        relative_path: &str,
+        destination_relative: &str,
+    ) -> Result<LoadedNote, NoteError> {
+        let source_relative =
+            checked_relative(relative_path).map_err(|reason| NoteError::Move {
+                path: self.notes_dir.join(relative_path),
+                reason,
+            })?;
+        let destination_relative =
+            checked_relative(destination_relative).map_err(|reason| NoteError::Move {
+                path: self.notes_dir.join(destination_relative),
+                reason,
+            })?;
+        if !is_markdown_file(Path::new(&destination_relative)) {
+            return Err(NoteError::Move {
+                path: self.notes_dir.join(&destination_relative),
+                reason: "a note keeps a Markdown file name".to_string(),
+            });
+        }
+        if source_relative == destination_relative {
+            return self.load(&source_relative);
+        }
+        let source = self.notes_dir.join(&source_relative);
+        let destination = self.notes_dir.join(&destination_relative);
+        let destination_dir = destination.parent().ok_or_else(|| NoteError::Move {
+            path: destination.clone(),
+            reason: "the destination has no folder".to_string(),
+        })?;
+        if !destination_dir.is_dir() {
+            return Err(NoteError::NotAFolder {
+                path: destination_dir.to_path_buf(),
+            });
+        }
+        if destination.exists() {
+            return Err(NoteError::Exists { path: destination });
+        }
+
+        let mut loaded = self.load(&source_relative)?;
+        if !loaded.note.had_frontmatter_id() {
+            loaded.note.frontmatter.set(
+                FRONTMATTER_ID,
+                serde_yaml::Value::String(loaded.note.id.to_string()),
+            );
+            self.save(&source_relative, &loaded.note)?;
+        }
+        std::fs::rename(&source, &destination).map_err(|error| NoteError::Move {
+            path: source.clone(),
+            reason: error.to_string(),
+        })?;
+
+        let mut order = self.order();
+        if let Some(slot) = order.iter_mut().find(|key| **key == source_relative) {
+            *slot = destination_relative.clone();
+        } else {
+            order.push(destination_relative.clone());
+        }
+        let _ = self.set_order(&order);
+
+        loaded.path = destination;
+        loaded.relative_path = destination_relative;
+        loaded.stamp = stamp_for(&loaded.path)?;
+        Ok(loaded)
+    }
+
+    /// A folder name under `notes/`, or `None` for the top level.
+    ///
+    /// An empty string, `/` and `None` all mean the top of `notes/`, which is
+    /// what "move out of a folder" asks for.
+    fn existing_folder(&self, folder: Option<&str>) -> Result<Option<String>, NoteError> {
+        let Some(folder) = folder else {
+            return Ok(None);
+        };
+        let folder = folder.trim().trim_matches('/');
+        if folder.is_empty() {
+            return Ok(None);
+        }
+        let relative = validate_note_folder_path(folder)?;
+        let directory = self.notes_dir.join(&relative);
+        if !directory.is_dir() {
+            return Err(NoteError::NotAFolder { path: directory });
+        }
+        Ok(Some(path_to_posix(&relative)))
+    }
+}
+
+/// A folder path under `notes/`, checked one component at a time.
+fn validate_note_folder_path(relative_dir: &str) -> Result<PathBuf, NoteError> {
+    let relative_dir = relative_dir.trim().trim_matches('/');
+    if relative_dir.is_empty() {
+        return Ok(PathBuf::new());
+    }
+    let mut path = PathBuf::new();
+    for part in relative_dir.split('/') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(NoteError::InvalidFolder {
+                name: relative_dir.to_string(),
+                reason: "a folder path cannot contain an empty part".to_string(),
+            });
+        }
+        let checked = validate_folder_name_with(
+            part,
+            RESERVED_NOTE_FOLDERS,
+            "that folder is reserved for a note's files",
+        )
+        .map_err(|error| NoteError::InvalidFolder {
+            name: part.to_string(),
+            reason: error.to_string(),
+        })?;
+        path.push(checked);
+    }
+    Ok(path)
+}
+
+/// A `<slug>.md` name that is free in `directory`.
+fn free_note_name(directory: &Path, title: &str) -> String {
+    let slug = slug_for_file_name(title);
+    let mut candidate = format!("{slug}.md");
+    let mut number = 2_u64;
+    while directory.join(&candidate).exists() {
+        candidate = format!("{slug} ({number}).md");
+        number += 1;
+    }
+    candidate
+}
+
+/// A name that is free in `directory`, keeping the extension readable.
+fn free_name_in(directory: &Path, name: &str) -> String {
+    if !directory.join(name).exists() {
+        return name.to_string();
+    }
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem.to_string(), format!(".{extension}")),
+        _ => (name.to_string(), String::new()),
+    };
+    let mut number = 2_u64;
+    loop {
+        let candidate = format!("{stem} ({number}){extension}");
+        if !directory.join(&candidate).exists() {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+/// How many notes a directory holds, at any depth.
+fn count_notes_in(directory: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            count += count_notes_in(&path);
+        } else if file_type.is_file() && is_markdown_file(&path) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Every folder under `notes/`, relative and `/`-separated, sorted.
+///
+/// The root `attachments` directory is the note files' own store, not a place
+/// notes are filed; a dot directory is metadata and a symlink could leave the
+/// campaign, so neither is a note folder.
+fn collect_note_folders(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, directory: &Path, folders: &mut Vec<String>, top: bool) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        children.sort();
+        for path in children {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            if top && name == ATTACHMENTS_DIR {
+                continue;
+            }
+            let Ok(file_type) =
+                std::fs::symlink_metadata(&path).map(|metadata| metadata.file_type())
+            else {
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            if let Ok(relative) = path.strip_prefix(root) {
+                folders.push(path_to_posix(relative));
+            }
+            walk(root, &path, folders, false);
+        }
+    }
+    let mut folders = Vec::new();
+    walk(root, root, &mut folders, true);
+    folders.sort();
+    folders
 }
 
 /// A note that was read from a known path.
@@ -1428,6 +1897,7 @@ fn build_index(campaign: &Path, notes_dir: &Path, maps_dir: &Path) -> NoteIndex 
         unresolved: Vec::new(),
         errors: Vec::new(),
         attachments: Vec::new(),
+        folders: collect_note_folders(notes_dir),
     };
     let mut note_files = Vec::new();
     let mut attachments = Vec::new();
@@ -1611,7 +2081,20 @@ fn build_index(campaign: &Path, notes_dir: &Path, maps_dir: &Path) -> NoteIndex 
         entry.backlinks.sort();
     }
 
-    entries.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    // The preference names the notes it knows about; a note it does not name
+    // keeps the scan's order after them, exactly as the maps' order file
+    // behaves. Nothing is hidden by a missing or damaged preference.
+    let order = read_order_at(campaign, NOTE_ORDER_FILE);
+    entries.sort_by(|left, right| {
+        let place = |entry: &NoteEntry| order.iter().position(|key| *key == entry.relative_path);
+        match (place(left), place(right)) {
+            (Some(left), Some(right)) => left.cmp(&right),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| left.relative_path.cmp(&right.relative_path))
+    });
     index.notes = entries;
     index.attachments = attachments
         .iter()
@@ -1862,6 +2345,21 @@ fn resolve_attachment(
     let path = notes_dir.join(&relative);
     if path.is_file() {
         return Ok(campaign_relative(campaign, &path));
+    }
+
+    // A note moved into a folder keeps the conventional `attachments/…`
+    // reference working: when the note-relative path misses, the same target
+    // is looked up from the notes root. The note-relative answer wins, so a
+    // sibling file is never shadowed by a root file of the same name.
+    if current_relative.is_some() && !target.starts_with('/') {
+        if let Some(from_root) = normalize_relative(&target) {
+            if from_root != relative {
+                let candidate = notes_dir.join(&from_root);
+                if candidate.is_file() {
+                    return Ok(campaign_relative(campaign, &candidate));
+                }
+            }
+        }
     }
 
     // An Obsidian embed often names only the file, not its folder. Look for
@@ -2490,6 +2988,320 @@ mod tests {
     }
 
     #[test]
+    fn folders_are_listed_and_attachments_is_not_a_note_folder() {
+        let directory = note_campaign("folders");
+        std::fs::create_dir_all(directory.join("notes/lore/old")).unwrap();
+        std::fs::create_dir_all(directory.join("notes/empty")).unwrap();
+        let store = NoteStore::new(&directory);
+        assert_eq!(
+            store.folders(),
+            vec![
+                "empty".to_string(),
+                "lore".to_string(),
+                "lore/old".to_string()
+            ],
+            "the root attachments store is not a note folder"
+        );
+        let index = store.index();
+        assert_eq!(index.folders, store.folders());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_folder_can_be_created_and_cannot_escape_or_reuse_a_name() {
+        let directory = note_campaign("create-folder");
+        let store = NoteStore::new(&directory);
+        assert_eq!(store.create_folder("lore/old").unwrap(), "lore/old");
+        assert!(directory.join("notes/lore/old").is_dir());
+        assert!(matches!(
+            store.create_folder("lore/old"),
+            Err(NoteError::Exists { .. })
+        ));
+        for bad in ["../escape", "lore/../escape", "attachments", ".hidden", "/"] {
+            assert!(
+                matches!(
+                    store.create_folder(bad),
+                    Err(NoteError::InvalidFolder { .. })
+                ),
+                "{bad:?} was accepted"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn creating_a_note_in_a_folder_uses_that_folder() {
+        let directory = note_campaign("create-in");
+        let store = NoteStore::new(&directory);
+        store.create_folder("lore").unwrap();
+        let created = store.create_in(Some("lore"), "The Gate", "").unwrap();
+        assert_eq!(created.relative_path, "lore/the-gate.md");
+        assert!(created.path.is_file());
+        assert!(store
+            .index()
+            .notes
+            .iter()
+            .any(|entry| entry.note.id == created.note.id));
+        assert!(
+            matches!(
+                store.create_in(Some("nowhere"), "X", ""),
+                Err(NoteError::NotAFolder { .. })
+            ),
+            "a note is not a reason to create a folder"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn moving_a_note_keeps_its_id_its_title_and_its_links() {
+        let directory = note_campaign("move-note");
+        let store = NoteStore::new(&directory);
+        store.create_folder("lore").unwrap();
+        let keep = store.create("Keep", "# Keep\n").unwrap();
+        let other = store.create("Other", "See [[Keep]].\n").unwrap();
+        let id = keep.note.id;
+
+        let moved = store.move_note(&keep.relative_path, Some("lore")).unwrap();
+        assert_eq!(moved.relative_path, "lore/keep.md");
+        assert_eq!(moved.note.id, id);
+        assert_eq!(moved.note.title, "Keep");
+        assert!(!keep.path.exists());
+
+        let index = store.index();
+        assert_eq!(index.notes.len(), 2, "nothing was lost");
+        let moved_entry = index.note(id).expect("the note is still indexed");
+        assert_eq!(moved_entry.relative_path, "lore/keep.md");
+        let other_entry = index
+            .note(other.note.id)
+            .expect("the other note is indexed");
+        assert!(
+            other_entry.links.iter().all(|link| link.is_resolved()),
+            "[[Keep]] still resolves after the move"
+        );
+        assert_eq!(
+            index.backlinks_of(id).len(),
+            1,
+            "the backlink follows the note"
+        );
+        assert_eq!(
+            store.order(),
+            vec!["lore/keep.md".to_string()],
+            "the preference follows the moved file"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn moving_a_note_without_an_id_pins_the_id_it_had() {
+        let directory = note_campaign("pin-on-move");
+        let store = NoteStore::new(&directory);
+        store.create_folder("lore").unwrap();
+        std::fs::write(directory.join("notes/Loose.md"), "# Loose\n\nText.\n").unwrap();
+        let before = store.index();
+        let loose = before
+            .notes
+            .iter()
+            .find(|entry| entry.relative_path == "Loose.md")
+            .unwrap();
+        let id = loose.note.id;
+        assert!(!loose.note.had_frontmatter_id());
+
+        let moved = store.move_note("Loose.md", Some("lore")).unwrap();
+        assert_eq!(moved.note.id, id, "the derived id is preserved");
+        let written = std::fs::read_to_string(&moved.path).unwrap();
+        assert!(
+            written.contains(&format!("id: {id}")),
+            "the id is written before the path changes: {written}"
+        );
+        let after = store.index();
+        assert!(
+            after.notes.iter().any(|entry| entry.note.id == id),
+            "the pinned id is the one the index sees"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn moving_a_note_keeps_a_conventional_attachments_link_working() {
+        let directory = note_campaign("attachment-link");
+        let store = NoteStore::new(&directory);
+        store.create_folder("lore").unwrap();
+        let note = store
+            .create("Plan", "The plan is ![](attachments/keep-plan.png).\n")
+            .unwrap();
+        assert!(
+            store.index().unresolved.is_empty(),
+            "the link resolves from the root"
+        );
+        let moved = store.move_note(&note.relative_path, Some("lore")).unwrap();
+        assert!(
+            store.index().unresolved.is_empty(),
+            "the root fallback keeps it resolving: {:?}",
+            store.index().unresolved
+        );
+        assert_eq!(moved.relative_path, "lore/plan.md");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn moving_a_note_to_a_chosen_path_renames_the_file_and_keeps_the_note() {
+        let directory = note_campaign("move-path");
+        let store = NoteStore::new(&directory);
+        store.create_folder("lore").unwrap();
+        let note = store.create("The Gate", "See [[Other]].\n").unwrap();
+        let other = store.create("Other", "Back to [[The Gate]].\n").unwrap();
+        let id = note.note.id;
+
+        let moved = store
+            .move_note_to(&note.relative_path, "lore/the-gate.md")
+            .unwrap();
+        assert_eq!(moved.relative_path, "lore/the-gate.md");
+        assert_eq!(moved.note.id, id);
+        assert_eq!(
+            moved.note.title, "The Gate",
+            "the title is not the file name"
+        );
+        let index = store.index();
+        assert!(index
+            .note(other.note.id)
+            .unwrap()
+            .links
+            .iter()
+            .all(|link| link.is_resolved()));
+        assert!(
+            matches!(
+                store.move_note_to("lore/the-gate.md", "lore/the-gate.txt"),
+                Err(NoteError::Move { .. })
+            ),
+            "a note keeps a Markdown file name"
+        );
+        assert!(
+            matches!(
+                store.move_note_to("lore/the-gate.md", "nowhere/the-gate.md"),
+                Err(NoteError::NotAFolder { .. })
+            ),
+            "the destination folder has to exist"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_move_refuses_a_name_that_is_already_taken() {
+        let directory = note_campaign("move-collision");
+        let store = NoteStore::new(&directory);
+        store.create_folder("lore").unwrap();
+        store
+            .create_in(Some("lore"), "Keep", "in the folder\n")
+            .unwrap();
+        let root = store.create("Keep", "at the top\n").unwrap();
+        let error = store
+            .move_note(&root.relative_path, Some("lore"))
+            .unwrap_err();
+        assert!(matches!(error, NoteError::Exists { .. }));
+        assert!(root.path.is_file(), "the note stays where it was");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn deleting_a_folder_moves_its_notes_subfolders_and_files_up() {
+        let directory = note_campaign("delete-folder");
+        let store = NoteStore::new(&directory);
+        store.create_folder("lore/old").unwrap();
+        let hall = store.create_in(Some("lore"), "Hall", "# Hall\n").unwrap();
+        let deep = store
+            .create_in(Some("lore/old"), "Deep", "# Deep\n")
+            .unwrap();
+        std::fs::write(directory.join("notes/lore/pic.png"), b"png").unwrap();
+        let top = store.create("Top", "# Top\n").unwrap();
+        store
+            .set_order(&[
+                "lore/hall.md".to_string(),
+                "lore/old/deep.md".to_string(),
+                top.relative_path.clone(),
+            ])
+            .unwrap();
+
+        let moved = store.delete_folder("lore").unwrap();
+        assert_eq!(moved, 2, "both notes were moved, not deleted");
+        assert!(!directory.join("notes/lore").exists());
+        assert!(directory.join("notes/hall.md").is_file());
+        assert!(directory.join("notes/old/deep.md").is_file());
+        assert!(directory.join("notes/pic.png").is_file());
+
+        let index = store.index();
+        assert_eq!(index.notes.len(), 3, "no note was lost");
+        assert!(index.folders.contains(&"old".to_string()));
+        assert_eq!(index.note(hall.note.id).unwrap().relative_path, "hall.md");
+        assert_eq!(
+            index.note(deep.note.id).unwrap().relative_path,
+            "old/deep.md"
+        );
+        assert!(index.note(top.note.id).is_some());
+        let order = store.order();
+        assert_eq!(
+            order,
+            vec![
+                "hall.md".to_string(),
+                "old/deep.md".to_string(),
+                top.relative_path.clone()
+            ],
+            "the preference is rewritten for both the note and the subtree"
+        );
+        assert!(!order.iter().any(|key| key.starts_with("lore/")));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn deleting_a_folder_renames_a_collision_instead_of_overwriting() {
+        let directory = note_campaign("delete-collision");
+        let store = NoteStore::new(&directory);
+        store.create_folder("lore").unwrap();
+        let root = store.create("Hall", "at the top\n").unwrap();
+        let inner = store
+            .create_in(Some("lore"), "Hall", "in the folder\n")
+            .unwrap();
+        store.delete_folder("lore").unwrap();
+        let index = store.index();
+        assert_eq!(index.notes.len(), 2);
+        assert_eq!(
+            index.note(root.note.id).unwrap().relative_path,
+            "hall.md",
+            "the note already at the top keeps its file"
+        );
+        assert_eq!(
+            index.note(inner.note.id).unwrap().relative_path,
+            "hall (2).md"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_order_preference_survives_a_scan_and_new_notes_join_the_end() {
+        let directory = note_campaign("note-order");
+        let store = NoteStore::new(&directory);
+        store.create("Alpha", "").unwrap();
+        store.create("Beta", "").unwrap();
+        store
+            .set_order(&["beta.md".to_string(), "alpha.md".to_string()])
+            .unwrap();
+        let names = |index: &NoteIndex| {
+            index
+                .notes
+                .iter()
+                .map(|entry| entry.relative_path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&store.index()), vec!["beta.md", "alpha.md"]);
+        store.create("Gamma", "").unwrap();
+        assert_eq!(
+            names(&store.index()),
+            vec!["beta.md", "alpha.md", "gamma.md"],
+            "a note the preference does not name keeps the scan's order after it"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn a_link_outside_the_notes_tree_is_reported() {
         let directory = std::env::temp_dir().join(format!(
             "planeweaver-notes-outside-{}-{}",
@@ -2510,6 +3322,17 @@ mod tests {
             .unresolved
             .iter()
             .any(|link| link.reason.contains("outside")));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_folder_delete_refuses_the_notes_root() {
+        let directory = note_campaign("delete-root");
+        let store = NoteStore::new(&directory);
+        assert!(matches!(
+            store.delete_folder(""),
+            Err(NoteError::InvalidFolder { .. })
+        ));
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

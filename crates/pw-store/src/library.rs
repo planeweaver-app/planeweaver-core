@@ -1038,6 +1038,23 @@ struct TrashRecord {
 }
 
 fn validate_folder_name(name: &str) -> Result<String, LibraryWriteError> {
+    validate_folder_name_with(
+        name,
+        RESERVED_MAP_FOLDERS,
+        "that folder is reserved for token art",
+    )
+}
+
+/// A folder name checked against one directory's reserved names.
+///
+/// Maps reserve `tokens` for token art and notes reserve `attachments` for a
+/// note's files; everything else about a name is the same rule for both, so
+/// both go through this one check.
+pub(crate) fn validate_folder_name_with(
+    name: &str,
+    reserved: &[&str],
+    reserved_reason: &str,
+) -> Result<String, LibraryWriteError> {
     let name = name.trim();
     let invalid = |reason: &str| LibraryWriteError::InvalidFolder {
         name: name.to_string(),
@@ -1052,8 +1069,8 @@ fn validate_folder_name(name: &str) -> Result<String, LibraryWriteError> {
     if name.starts_with('.') {
         return Err(invalid("a folder cannot start with a dot"));
     }
-    if RESERVED_MAP_FOLDERS.contains(&name) {
-        return Err(invalid("that folder is reserved for token art"));
+    if reserved.contains(&name) {
+        return Err(invalid(reserved_reason));
     }
     if name.contains('/') || name.contains('\\') {
         return Err(invalid("a folder name cannot contain a path separator"));
@@ -1243,7 +1260,7 @@ fn trash_date(now: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
 }
 
-fn relative_key(path: &Path) -> String {
+pub(crate) fn relative_key(path: &Path) -> String {
     path.components()
         .filter_map(|component| match component {
             std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
@@ -1265,31 +1282,48 @@ fn relative_from_key(key: &str) -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
-fn order_path(campaign_dir: &Path) -> PathBuf {
-    campaign_dir.join(CAMPAIGN_META_DIR).join(ORDER_FILE)
-}
-
-fn read_order(campaign_dir: &Path) -> Vec<String> {
-    let Ok(body) = std::fs::read_to_string(order_path(campaign_dir)) else {
+/// The order recorded in a named preference file inside the campaign's
+/// metadata directory.
+///
+/// Maps keep theirs in `order.json`; notes keep theirs in `notes-order.json`.
+/// The shape, the location and the rule are the same for both: the scan reads
+/// what is on disk, and this file only says in which order to show it, so a
+/// missing or damaged preference falls back to the scan's own order instead of
+/// hiding anything.
+pub(crate) fn read_order_at(campaign_dir: &Path, file: &str) -> Vec<String> {
+    let path = campaign_dir.join(CAMPAIGN_META_DIR).join(file);
+    let Ok(body) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
     match serde_json::from_str::<OrderFile>(&body) {
         Ok(file) => file.order,
         Err(error) => {
-            tracing::warn!("ignoring {}: {error}", order_path(campaign_dir).display());
+            tracing::warn!("ignoring {}: {error}", path.display());
             Vec::new()
         }
     }
 }
 
-fn write_order(campaign_dir: &Path, order: &[String]) -> Result<(), LibraryWriteError> {
+pub(crate) fn write_order_at(
+    campaign_dir: &Path,
+    file: &str,
+    order: &[String],
+) -> Result<(), LibraryWriteError> {
     write_json(
-        &order_path(campaign_dir),
+        &campaign_dir.join(CAMPAIGN_META_DIR).join(file),
         &OrderFile {
             version: 1,
             order: order.to_vec(),
         },
     )
+}
+
+fn read_order(campaign_dir: &Path) -> Vec<String> {
+    read_order_at(campaign_dir, ORDER_FILE)
+}
+
+fn write_order(campaign_dir: &Path, order: &[String]) -> Result<(), LibraryWriteError> {
+    write_order_at(campaign_dir, ORDER_FILE, order)
 }
 
 /// The order the campaign currently shows, as keys. Used before a structural
