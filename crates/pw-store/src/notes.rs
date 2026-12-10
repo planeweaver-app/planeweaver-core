@@ -560,7 +560,7 @@ impl NoteEntry {
 }
 
 /// The result of reading every note in a campaign.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NoteIndex {
     pub campaign: PathBuf,
     pub notes_dir: PathBuf,
@@ -1115,10 +1115,32 @@ impl NoteStore {
         title: &str,
         body: &str,
     ) -> Result<LoadedNote, NoteError> {
+        self.create_in_with_maps(folder, title, body, &[])
+    }
+
+    /// Create a note already attached to maps.
+    ///
+    /// The attachment is written in the one save that creates the file, so a
+    /// reader never sees a note that exists without the map it was made for.
+    /// `maps` are campaign-relative paths, the spelling the frontmatter has
+    /// always used.
+    pub fn create_in_with_maps(
+        &self,
+        folder: Option<&str>,
+        title: &str,
+        body: &str,
+        maps: &[String],
+    ) -> Result<LoadedNote, NoteError> {
         let folder = self.existing_folder(folder)?;
         let title = title.trim();
         let title = if title.is_empty() { "Untitled" } else { title };
-        let note = Note::new(title, body);
+        let mut note = Note::new(title, body);
+        if !maps.is_empty() {
+            note.frontmatter.set(
+                FRONTMATTER_MAPS,
+                Value::Sequence(maps.iter().map(|map| Value::String(map.clone())).collect()),
+            );
+        }
         let relative_path = self.free_note_path_in(folder.as_deref(), title);
         let path = self.save(&relative_path, &note)?;
         let stamp = stamp_for(&path)?;
@@ -1128,6 +1150,33 @@ impl NoteStore {
             relative_path,
             stamp,
         })
+    }
+
+    /// Create the folder a map's notes belong in.
+    ///
+    /// The name comes from the map's file stem, sanitised for a directory and
+    /// kept readable (capitals and spaces stay). A name already on disk is
+    /// never reused or written into: the next free ` (2)`, ` (3)` is created
+    /// instead, so two maps called `Keep` in different folders keep their
+    /// notes apart. The folder is created, never emptied or replaced.
+    pub fn create_map_folder(&self, map: &str) -> Result<String, NoteError> {
+        if !self.campaign.is_dir() {
+            return Err(NoteError::FolderGone {
+                path: self.campaign.clone(),
+            });
+        }
+        std::fs::create_dir_all(&self.notes_dir).map_err(|error| NoteError::Write {
+            path: self.notes_dir.clone(),
+            reason: error.to_string(),
+        })?;
+        let name = map_note_folder_name(map);
+        let free = free_folder_name(&self.notes_dir, &name);
+        let directory = self.notes_dir.join(&free);
+        std::fs::create_dir(&directory).map_err(|error| NoteError::Write {
+            path: directory,
+            reason: error.to_string(),
+        })?;
+        Ok(free)
     }
 
     /// A free `<slug>.md` name under `notes/`, without creating anything.
@@ -1498,6 +1547,72 @@ fn free_name_in(directory: &Path, name: &str) -> String {
         }
         number += 1;
     }
+}
+
+/// A folder name that is free in `directory`, with the next ` (2)` suffix.
+///
+/// The comparison ignores case because the campaign may live on a
+/// case-insensitive filesystem: `Keep` and `keep` are one directory there,
+/// and a second map must not be told it made its own folder when it wrote
+/// into the first map's.
+fn free_folder_name(directory: &Path, name: &str) -> String {
+    let taken: Vec<String> = std::fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_free = |candidate: &str| !taken.iter().any(|entry| entry == &candidate.to_lowercase());
+    if is_free(name) {
+        return name.to_string();
+    }
+    let mut number = 2_u64;
+    loop {
+        let candidate = format!("{name} ({number})");
+        if is_free(&candidate) {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+/// The folder name a map's notes belong in.
+///
+/// It is the map's file stem, kept readable: capitals and spaces stay, a path
+/// separator or a character a filesystem refuses becomes a dash, and a name
+/// that is empty, hidden, `.`/`..` or one of the reserved note folders is
+/// given a safe form. The result is one component, never a path; uniqueness
+/// on disk is [`NoteStore::create_map_folder`]'s job, not this function's.
+pub fn map_note_folder_name(map: &str) -> String {
+    let stem = Path::new(map)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| map.to_string());
+    let mut name = String::new();
+    for character in stem.chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+        {
+            name.push('-');
+        } else {
+            name.push(character);
+        }
+    }
+    let name = name.trim().trim_end_matches(['.', ' ']).trim();
+    let name = name.trim_start_matches('.').trim();
+    let mut name: String = name.chars().take(80).collect();
+    if name.is_empty() {
+        name = "map".to_string();
+    }
+    if name == "." || name == ".." || RESERVED_NOTE_FOLDERS.contains(&name.as_str()) {
+        name.push_str(" notes");
+    }
+    name
 }
 
 /// How many notes a directory holds, at any depth.
@@ -3048,6 +3163,94 @@ mod tests {
                 Err(NoteError::NotAFolder { .. })
             ),
             "a note is not a reason to create a folder"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_map_folder_is_named_after_the_map_and_sanitised() {
+        assert_eq!(map_note_folder_name("maps/The Keep.png"), "The Keep");
+        assert_eq!(
+            map_note_folder_name("maps/Crypt: Level 2.png"),
+            "Crypt- Level 2"
+        );
+        assert_eq!(map_note_folder_name("maps/a/b.png"), "b");
+        assert_eq!(map_note_folder_name("maps/.hidden.png"), "hidden");
+        assert_eq!(map_note_folder_name("maps/...png"), "map");
+        assert_eq!(map_note_folder_name(""), "map");
+        assert_eq!(
+            map_note_folder_name("maps/attachments.png"),
+            "attachments notes",
+            "the store's own attachment directory is not a map folder"
+        );
+        assert!(
+            !map_note_folder_name("maps/a\u{0}b.png").contains('\u{0}'),
+            "a control character cannot reach a directory name"
+        );
+        let long = map_note_folder_name(&format!("maps/{}.png", "x".repeat(200)));
+        assert_eq!(long.chars().count(), 80);
+    }
+
+    #[test]
+    fn a_map_folder_never_overwrites_an_existing_folder() {
+        let directory = note_campaign("map-folder-collision");
+        let store = NoteStore::new(&directory);
+        let first = directory.join("notes/The Keep");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("mine.md"), "# Mine\n").unwrap();
+
+        let created = store.create_map_folder("maps/The Keep.png").unwrap();
+        assert_eq!(created, "The Keep (2)");
+        assert!(directory.join("notes/The Keep (2)").is_dir());
+        assert!(
+            first.join("mine.md").is_file(),
+            "the folder that was already there is untouched"
+        );
+
+        let again = store.create_map_folder("maps/The Keep.png").unwrap();
+        assert_eq!(again, "The Keep (3)");
+
+        // A case-only difference is a collision on the filesystems macOS and
+        // Windows use, so the store must not rely on the host's comparison.
+        let case = store.create_map_folder("maps/the keep.png").unwrap();
+        assert_eq!(case, "the keep (4)");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_note_created_for_a_map_keeps_its_association() {
+        let directory = note_campaign("map-association");
+        std::fs::write(directory.join("maps/The Keep.png"), b"map").unwrap();
+        let store = NoteStore::new(&directory);
+        let folder = store.create_map_folder("maps/The Keep.png").unwrap();
+        let created = store
+            .create_in_with_maps(
+                Some(&folder),
+                "Session two",
+                "# Session two\n",
+                &["maps/The Keep.png".to_string()],
+            )
+            .unwrap();
+        assert_eq!(created.relative_path, "The Keep/session-two.md");
+        assert_eq!(
+            created.note.frontmatter.maps(),
+            vec!["maps/The Keep.png".to_string()]
+        );
+
+        let index = store.index();
+        let matches = index.notes_for_map("maps/The Keep.png");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].note.id, created.note.id);
+        assert!(index.notes_for_map("The Keep.png").len() == 1);
+        assert_eq!(
+            store
+                .load(&created.relative_path)
+                .unwrap()
+                .note
+                .frontmatter
+                .maps(),
+            vec!["maps/The Keep.png".to_string()],
+            "the association survives a reload"
         );
         let _ = std::fs::remove_dir_all(&directory);
     }
