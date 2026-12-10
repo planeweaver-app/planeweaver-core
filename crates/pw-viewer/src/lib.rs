@@ -131,6 +131,13 @@ pub const MEASURE_LABEL_HALO: f32 = 2.0;
 /// How far above the line's midpoint or the circle's centre the number sits.
 pub const MEASURE_LABEL_OFFSET: f32 = 26.0;
 
+/// How many straight pieces a cone's far arc is drawn with in the draw list.
+///
+/// The list has no arc primitive, so a backend that can draw a line draws a
+/// cone. Eighteen pieces put the chord's error at a large projector size
+/// below a pixel, and both windows use the same list, so they agree.
+pub const CONE_ARC_SEGMENTS: usize = 18;
+
 /// The eight directions a label's halo is stamped in, in units of
 /// [`TOKEN_LABEL_HALO`].
 ///
@@ -788,10 +795,56 @@ fn measure_items<'a>(
                 });
             }
         }
+        MeasureMode::Cone => {
+            // A cone is two sides and a sampled arc. The draw list has no
+            // arc primitive, so the arc is the same straight pieces every
+            // backend can already draw; the samples include the exact ends,
+            // so the sides meet it without a gap.
+            let (left, right) = measurement.cone_arc();
+            let left = projection.map_to_screen(left);
+            let right = projection.map_to_screen(right);
+            let arc: Vec<Point> = measurement
+                .cone_arc_points(CONE_ARC_SEGMENTS)
+                .into_iter()
+                .map(|point| projection.map_to_screen(point))
+                .collect();
+            for (width, color) in [(5.0, MEASURE_HALO_COLOR), (2.0, MEASURE_COLOR)] {
+                for side in [left, right] {
+                    items.push(DrawItem::Line {
+                        start,
+                        end: side,
+                        width,
+                        color,
+                    });
+                }
+                for pair in arc.windows(2) {
+                    items.push(DrawItem::Line {
+                        start: pair[0],
+                        end: pair[1],
+                        width,
+                        color,
+                    });
+                }
+            }
+        }
     }
 
+    // A line and a cone mark their ends; a circle marks only its centre,
+    // because its rim already says where the radius reaches.
+    let dots: Vec<Point> = match measurement.mode {
+        MeasureMode::Line => vec![start, end],
+        MeasureMode::Circle => vec![start],
+        MeasureMode::Cone => {
+            let (left, right) = measurement.cone_arc();
+            vec![
+                start,
+                projection.map_to_screen(left),
+                projection.map_to_screen(right),
+            ]
+        }
+    };
     for (dot_radius, color) in [(4.5, MEASURE_HALO_COLOR), (3.0, MEASURE_COLOR)] {
-        for centre in [start, end] {
+        for centre in dots.iter().copied() {
             items.push(DrawItem::Dot {
                 centre,
                 radius: dot_radius,
@@ -802,8 +855,9 @@ fn measure_items<'a>(
 
     // The number, in the map's own unit: the same text the DM's chrome
     // reads, from the same `Measurement::text`. It sits above the line's
-    // midpoint or the circle's centre, and is clamped to the viewport so a
-    // mark near an edge does not push its number off the projector.
+    // midpoint, the circle's centre or the cone's axis, and is clamped to
+    // the viewport so a mark near an edge does not push its number off the
+    // projector.
     let text = measurement.text(
         document.grid.measure_unit,
         document.grid.square_size.max(1) as f32,
@@ -811,6 +865,10 @@ fn measure_items<'a>(
     let anchor = match measurement.mode {
         MeasureMode::Line => Point::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5),
         MeasureMode::Circle => start,
+        MeasureMode::Cone => Point::new(
+            start.x + (end.x - start.x) * 0.7,
+            start.y + (end.y - start.y) * 0.7,
+        ),
     };
     let origin = Point::new(
         anchor.x,
@@ -1475,6 +1533,71 @@ mod tests {
             2,
             "the players' view draws the same circle"
         );
+    }
+
+    #[test]
+    fn a_cone_is_two_sides_an_arc_and_the_same_number_in_both_views() {
+        let map = MapDocument::new("Test", GridSpec::new(70, 700, 700));
+        let cone = pw_core::measure::Measurement {
+            start: Point::new(140.0, 140.0),
+            end: Point::new(350.0, 140.0),
+            mode: pw_core::measure::MeasureMode::Cone,
+        };
+        let list = Viewer::new(ViewOptions::default())
+            .with_measure(Some(cone))
+            .build(&map, &projection());
+
+        // Two sides and an eighteen-piece arc, each painted twice for the
+        // halo and the light stroke.
+        let lines = list
+            .items
+            .iter()
+            .filter(|item| matches!(item, DrawItem::Line { .. }))
+            .count();
+        assert_eq!(lines, (2 + CONE_ARC_SEGMENTS) * 2);
+        let dots = list
+            .items
+            .iter()
+            .filter(|item| matches!(item, DrawItem::Dot { .. }))
+            .count();
+        assert_eq!(dots, 6, "the apex and both arc ends, each with a halo");
+
+        let expected = cone.text(map.grid.measure_unit, map.grid.square_size as f32);
+        assert!(expected.contains(" sq"), "a cone labels its squares");
+        let fill = list
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DrawItem::Text { text, color, .. } if *color == MEASURE_COLOR => Some(text),
+                _ => None,
+            })
+            .expect("the cone's number");
+        assert_eq!(*fill, expected);
+
+        // The players' view reads the same geometry and the same text.
+        let players = Viewer::new(ViewOptions {
+            player_view: true,
+            ..Default::default()
+        })
+        .with_measure(Some(cone))
+        .build(&map, &projection());
+        assert_eq!(
+            players
+                .items
+                .iter()
+                .filter(|item| matches!(item, DrawItem::Line { .. }))
+                .count(),
+            lines
+        );
+        let players_text = players
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DrawItem::Text { text, color, .. } if *color == MEASURE_COLOR => Some(text),
+                _ => None,
+            })
+            .expect("the players' cone number");
+        assert_eq!(*players_text, expected);
     }
 
     #[test]
