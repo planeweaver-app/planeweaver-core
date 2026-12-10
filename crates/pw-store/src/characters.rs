@@ -570,6 +570,14 @@ impl CharacterStore {
         let path = self.path_of(id).ok_or(CharacterError::NotFound(id))?;
         let notes = collect_note_references(&self.campaign, &character, ReferenceMode::Delete);
         let tokens = collect_token_references(&self.maps_dir, id);
+        // The preserved archive belongs to the character; remove it with the
+        // character, but never a path outside the campaign's characters/.
+        if let Some(source) = &character.source {
+            let raw = self.campaign.join(&source.raw);
+            if raw.starts_with(self.characters_dir.join(IMPORTS_DIR)) && raw.is_file() {
+                let _ = std::fs::remove_file(raw);
+            }
+        }
         std::fs::remove_file(&path).map_err(|error| CharacterError::Write {
             path: path.clone(),
             reason: error.to_string(),
