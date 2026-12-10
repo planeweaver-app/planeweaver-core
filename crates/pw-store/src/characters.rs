@@ -27,6 +27,15 @@ pub const CHARACTERS_DIR: &str = "characters";
 /// The directory that holds character avatars.
 pub const AVATARS_DIR: &str = "avatars";
 
+/// The directory that holds preserved import archives.
+pub const IMPORTS_DIR: &str = "imports";
+
+/// Directories under `characters/` that are never categories.
+pub const RESERVED_CHARACTER_FOLDERS: &[&str] = &[AVATARS_DIR, IMPORTS_DIR];
+
+/// The file, inside the campaign metadata, that records character order.
+pub const CHARACTER_ORDER_FILE: &str = "characters-order.json";
+
 /// A character error: an unreadable file, malformed JSON, or a missing one.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CharacterError {
@@ -48,6 +57,14 @@ pub enum CharacterError {
     InvalidName,
     #[error("could not copy avatar {path}: {reason}")]
     Avatar { path: PathBuf, reason: String },
+    #[error("{name:?} is not a usable character category: {reason}")]
+    InvalidFolder { name: String, reason: String },
+    #[error("{path} already exists")]
+    Exists { path: PathBuf },
+    #[error("{path} could not be moved: {reason}")]
+    Move { path: PathBuf, reason: String },
+    #[error("{path} still holds {reason}; nothing was deleted")]
+    FolderNotEmpty { path: PathBuf, reason: String },
 }
 
 /// One character and the file it came from.
@@ -55,13 +72,19 @@ pub enum CharacterError {
 pub struct CharacterEntry {
     pub character: Character,
     pub path: PathBuf,
+    /// The category folder under `characters/`, or `None` at the top level.
+    pub folder: Option<String>,
+    /// Path relative to `characters/`, with `/` separators.
+    pub relative: String,
 }
 
 /// What a scan found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CharacterIndex {
     pub directory: PathBuf,
-    /// Characters sorted by name and then id.
+    /// Category folders under `characters/`, sorted.
+    pub folders: Vec<String>,
+    /// Characters sorted by the order file, then name and id.
     pub characters: Vec<CharacterEntry>,
     /// Files that could not be read or parsed. One bad file does not stop
     /// the rest.
@@ -168,69 +191,112 @@ impl CharacterStore {
         &self.characters_dir
     }
 
-    /// Read every character file.
+    /// Read every character file, including one level of category folders.
     pub fn scan(&self) -> CharacterIndex {
         let mut index = CharacterIndex {
             directory: self.characters_dir.clone(),
+            folders: self.folders(),
             characters: Vec::new(),
             errors: Vec::new(),
         };
-        let entries = match std::fs::read_dir(&self.characters_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return index,
-            Err(error) => {
-                index.errors.push(CharacterError::Read {
-                    path: self.characters_dir.clone(),
-                    reason: error.to_string(),
-                });
-                return index;
-            }
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .map(|extension| extension.eq_ignore_ascii_case("json"))
-                        .unwrap_or(false)
-            })
-            .collect();
-        paths.sort();
-        for path in paths {
+        let order = self.read_order();
+        let mut paths: Vec<(PathBuf, Option<String>)> = Vec::new();
+        collect_level(&self.characters_dir, None, &mut paths, &mut index.errors);
+        for folder in &index.folders {
+            collect_level(
+                &self.characters_dir.join(folder),
+                Some(folder.clone()),
+                &mut paths,
+                &mut index.errors,
+            );
+        }
+        for (path, folder) in paths {
             match load_character_file(&path) {
-                Ok(character) => index.characters.push(CharacterEntry { character, path }),
+                Ok(character) => {
+                    let relative = relative_key(&path, &self.characters_dir);
+                    index.characters.push(CharacterEntry {
+                        character,
+                        path,
+                        folder,
+                        relative,
+                    });
+                }
                 Err(error) => index.errors.push(error),
             }
         }
         index.characters.sort_by(|left, right| {
-            left.character
-                .name()
-                .to_lowercase()
-                .cmp(&right.character.name().to_lowercase())
-                .then_with(|| left.character.id.cmp(&right.character.id))
+            let place = |entry: &CharacterEntry| {
+                order
+                    .iter()
+                    .position(|key| *key == entry.relative)
+            };
+            match (place(left), place(right)) {
+                (Some(left), Some(right)) => left.cmp(&right),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| {
+                left.character
+                    .name()
+                    .to_lowercase()
+                    .cmp(&right.character.name().to_lowercase())
+            })
+            .then_with(|| left.character.id.cmp(&right.character.id))
         });
         index
     }
 
-    /// The path a character's file would have.
+    /// The category folders under `characters/`, sorted.
+    pub fn folders(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.characters_dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .filter(|name| !name.starts_with('.'))
+                    .filter(|name| !RESERVED_CHARACTER_FOLDERS.contains(name))
+                    .map(str::to_string)
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The path a new character's file would have at the top level.
     pub fn path_for(&self, id: Uuid) -> PathBuf {
         self.characters_dir.join(format!("{id}.json"))
     }
 
+    /// The path a character's file has now, wherever it is filed.
+    pub fn path_of(&self, id: Uuid) -> Option<PathBuf> {
+        let name = format!("{id}.json");
+        let top = self.characters_dir.join(&name);
+        if top.is_file() {
+            return Some(top);
+        }
+        self.folders()
+            .into_iter()
+            .map(|folder| self.characters_dir.join(folder).join(&name))
+            .find(|path| path.is_file())
+    }
+
     /// Read one character.
     pub fn load(&self, id: Uuid) -> Result<Character, CharacterError> {
-        let path = self.path_for(id);
-        if !path.is_file() {
-            return Err(CharacterError::NotFound(id));
-        }
+        let path = self.path_of(id).ok_or(CharacterError::NotFound(id))?;
         load_character_file(&path)
     }
 
-    /// Write one character, creating the directory if needed.
+    /// Write one character, keeping its current category when it has one.
     pub fn save(&self, character: &Character) -> Result<PathBuf, CharacterError> {
-        let path = self.path_for(character.id);
+        let path = self
+            .path_of(character.id)
+            .unwrap_or_else(|| self.path_for(character.id));
         std::fs::create_dir_all(&self.characters_dir).map_err(|error| CharacterError::Write {
             path: path.clone(),
             reason: error.to_string(),
@@ -241,6 +307,191 @@ impl CharacterStore {
             reason: error.to_string(),
         })?;
         Ok(path)
+    }
+
+    /// Create a category folder under `characters/`.
+    pub fn create_folder(&self, name: &str) -> Result<PathBuf, CharacterError> {
+        let name = validate_folder_name(name)?;
+        let directory = self.characters_dir.join(&name);
+        if directory.exists() {
+            return Err(CharacterError::Exists { path: directory });
+        }
+        std::fs::create_dir_all(&self.characters_dir).map_err(|error| CharacterError::Write {
+            path: self.characters_dir.clone(),
+            reason: error.to_string(),
+        })?;
+        std::fs::create_dir(&directory).map_err(|error| CharacterError::Write {
+            path: directory.clone(),
+            reason: error.to_string(),
+        })?;
+        Ok(directory)
+    }
+
+    /// Move a character into a category, or back to the top level.
+    pub fn move_to_folder(
+        &self,
+        id: Uuid,
+        folder: Option<&str>,
+    ) -> Result<PathBuf, CharacterError> {
+        let source = self.path_of(id).ok_or(CharacterError::NotFound(id))?;
+        let destination_dir = match folder {
+            Some(name) => {
+                let name = validate_folder_name(name)?;
+                let directory = self.characters_dir.join(&name);
+                if !directory.is_dir() {
+                    return Err(CharacterError::Move {
+                        path: directory,
+                        reason: "the category does not exist".to_string(),
+                    });
+                }
+                directory
+            }
+            None => self.characters_dir.clone(),
+        };
+        let file_name = source
+            .file_name()
+            .ok_or_else(|| CharacterError::Move {
+                path: source.clone(),
+                reason: "the file has no name".to_string(),
+            })?
+            .to_os_string();
+        let destination = destination_dir.join(&file_name);
+        if destination == source {
+            return Ok(source);
+        }
+        if destination.exists() {
+            return Err(CharacterError::Exists { path: destination });
+        }
+        std::fs::rename(&source, &destination).map_err(|error| CharacterError::Move {
+            path: destination.clone(),
+            reason: error.to_string(),
+        })?;
+        let old_key = relative_key(&source, &self.characters_dir);
+        let new_key = relative_key(&destination, &self.characters_dir);
+        let mut order = self.read_order();
+        if let Some(slot) = order.iter_mut().find(|key| **key == old_key) {
+            *slot = new_key;
+        } else {
+            order.push(new_key);
+        }
+        let _ = self.write_order(&order);
+        Ok(destination)
+    }
+
+    /// Delete a category by moving its characters to the top level.
+    ///
+    /// Nothing is deleted with the category. A character that cannot move
+    /// (because a file of the same name is already there) leaves the folder
+    /// in place and reports why.
+    pub fn delete_folder(&self, name: &str) -> Result<usize, CharacterError> {
+        let name = validate_folder_name(name)?;
+        let directory = self.characters_dir.join(&name);
+        if !directory.is_dir() {
+            return Err(CharacterError::Move {
+                path: directory,
+                reason: "the category does not exist".to_string(),
+            });
+        }
+        let mut moved = 0;
+        let entries = std::fs::read_dir(&directory).map_err(|error| CharacterError::Move {
+            path: directory.clone(),
+            reason: error.to_string(),
+        })?;
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let path = entry.path();
+            if !path.is_file()
+                || !path
+                    .extension()
+                    .map(|extension| extension.eq_ignore_ascii_case("json"))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let destination = self.characters_dir.join(&file_name);
+            if destination.exists() {
+                return Err(CharacterError::FolderNotEmpty {
+                    path: directory,
+                    reason: format!("{} is already at the top level", file_name.to_string_lossy()),
+                });
+            }
+            std::fs::rename(&path, &destination).map_err(|error| CharacterError::Move {
+                path: destination.clone(),
+                reason: error.to_string(),
+            })?;
+            moved += 1;
+        }
+        std::fs::remove_dir(&directory).map_err(|error| CharacterError::FolderNotEmpty {
+            path: directory,
+            reason: error.to_string(),
+        })?;
+        Ok(moved)
+    }
+
+    /// Move one character one place earlier or later in the display order.
+    pub fn move_in_order(&self, id: Uuid, delta: isize) -> Result<bool, CharacterError> {
+        let index = self.scan();
+        let Some(current) = index.characters.iter().position(|entry| entry.character.id == id)
+        else {
+            return Err(CharacterError::NotFound(id));
+        };
+        let target = (current as isize + delta).clamp(0, index.characters.len() as isize - 1)
+            as usize;
+        if target == current {
+            return Ok(false);
+        }
+        let mut order: Vec<String> = index
+            .characters
+            .iter()
+            .map(|entry| entry.relative.clone())
+            .collect();
+        order.swap(current, target);
+        self.write_order(&order)?;
+        Ok(true)
+    }
+
+    fn order_path(&self) -> PathBuf {
+        self.campaign
+            .join(crate::library::CAMPAIGN_META_DIR)
+            .join(CHARACTER_ORDER_FILE)
+    }
+
+    fn read_order(&self) -> Vec<String> {
+        let Ok(body) = std::fs::read_to_string(self.order_path()) else {
+            return Vec::new();
+        };
+        #[derive(serde::Deserialize)]
+        struct Order {
+            #[serde(default)]
+            order: Vec<String>,
+        }
+        serde_json::from_str::<Order>(&body)
+            .map(|order| order.order)
+            .unwrap_or_default()
+    }
+
+    fn write_order(&self, order: &[String]) -> Result<(), CharacterError> {
+        #[derive(serde::Serialize)]
+        struct Order<'a> {
+            version: u32,
+            order: &'a [String],
+        }
+        let path = self.order_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| CharacterError::Write {
+                path: parent.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        }
+        let body = serde_json::to_string_pretty(&Order { version: 1, order })
+            .map_err(|error| CharacterError::Write {
+                path: path.clone(),
+                reason: error.to_string(),
+            })?;
+        atomic_write(&path, body.as_bytes()).map_err(|error| CharacterError::Write {
+            path,
+            reason: error.to_string(),
+        })
     }
 
     /// Create and save a character with a fresh id.
@@ -316,7 +567,7 @@ impl CharacterStore {
     /// rewritten.
     pub fn delete(&self, id: Uuid) -> Result<CharacterChangeReport, CharacterError> {
         let character = self.load(id)?;
-        let path = self.path_for(id);
+        let path = self.path_of(id).ok_or(CharacterError::NotFound(id))?;
         let notes = collect_note_references(&self.campaign, &character, ReferenceMode::Delete);
         let tokens = collect_token_references(&self.maps_dir, id);
         std::fs::remove_file(&path).map_err(|error| CharacterError::Write {
@@ -358,6 +609,69 @@ impl CharacterStore {
             tokens: Vec::new(),
         })
     }
+}
+
+fn collect_level(
+    directory: &Path,
+    folder: Option<String>,
+    paths: &mut Vec<(PathBuf, Option<String>)>,
+    errors: &mut Vec<CharacterError>,
+) {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            errors.push(CharacterError::Read {
+                path: directory.to_path_buf(),
+                reason: error.to_string(),
+            });
+            return;
+        }
+    };
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .map(|extension| extension.eq_ignore_ascii_case("json"))
+                .unwrap_or(false)
+        {
+            paths.push((path, folder.clone()));
+        }
+    }
+}
+
+fn relative_key(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn validate_folder_name(name: &str) -> Result<String, CharacterError> {
+    let name = name.trim();
+    let invalid = |reason: &str| CharacterError::InvalidFolder {
+        name: name.to_string(),
+        reason: reason.to_string(),
+    };
+    if name.is_empty() {
+        return Err(invalid("the name is empty"));
+    }
+    if name == "." || name == ".." {
+        return Err(invalid("a category cannot be . or .."));
+    }
+    if name.starts_with('.') {
+        return Err(invalid("a category cannot start with a dot"));
+    }
+    if RESERVED_CHARACTER_FOLDERS.contains(&name) {
+        return Err(invalid("that folder is reserved"));
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err(invalid("a category name cannot contain a path separator"));
+    }
+    Ok(name.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -643,6 +957,86 @@ mod tests {
         assert_eq!(report.name, "Captain Rowan");
         assert_eq!(store.load(character.id).unwrap().name(), "Captain Rowan");
         assert_eq!(store.path_for(character.id), path);
+    }
+
+    #[test]
+    fn categories_hold_characters_and_move_back() {
+        let temp = TempDir::new("categories");
+        let store = CharacterStore::new(&temp.0);
+        let a = store.create("A").unwrap();
+        let b = store.create("B").unwrap();
+        store.create_folder("Ruins").unwrap();
+        let moved = store.move_to_folder(b.id, Some("Ruins")).unwrap();
+        assert_eq!(moved, store.characters_dir().join("Ruins").join(format!("{}.json", b.id)));
+        let index = store.scan();
+        assert_eq!(index.folders, vec!["Ruins"]);
+        assert_eq!(index.characters.len(), 2);
+        assert_eq!(index.character(b.id).unwrap().folder.as_deref(), Some("Ruins"));
+        assert_eq!(index.character(a.id).unwrap().folder, None);
+        assert_eq!(store.load(b.id).unwrap().name(), "B");
+
+        // A save keeps the character in its category.
+        let mut b = store.load(b.id).unwrap();
+        b.set_name("B the Second");
+        store.save(&b).unwrap();
+        assert!(store.characters_dir().join("Ruins").join(format!("{}.json", b.id)).is_file());
+        assert!(!store.path_for(b.id).is_file());
+
+        let back = store.move_to_folder(b.id, None).unwrap();
+        assert_eq!(back, store.path_for(b.id));
+        assert_eq!(store.scan().character(b.id).unwrap().folder, None);
+    }
+
+    #[test]
+    fn deleting_a_category_moves_its_characters_out_and_deletes_nothing() {
+        let temp = TempDir::new("category-delete");
+        let store = CharacterStore::new(&temp.0);
+        let a = store.create("A").unwrap();
+        store.create_folder("Ruins").unwrap();
+        store.move_to_folder(a.id, Some("Ruins")).unwrap();
+        assert_eq!(store.delete_folder("Ruins").unwrap(), 1);
+        assert!(!store.characters_dir().join("Ruins").exists());
+        assert!(store.path_for(a.id).is_file());
+        assert_eq!(store.load(a.id).unwrap().name(), "A");
+    }
+
+    #[test]
+    fn a_category_name_cannot_escape_or_reuse_a_reserved_name() {
+        let temp = TempDir::new("category-names");
+        let store = CharacterStore::new(&temp.0);
+        for bad in ["", "..", ".hidden", "a/b", "a\\b", "avatars", "imports"] {
+            assert!(store.create_folder(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn scan_ignores_the_avatar_and_import_directories() {
+        let temp = TempDir::new("category-reserved");
+        let store = CharacterStore::new(&temp.0);
+        store.create("A").unwrap();
+        std::fs::create_dir_all(store.characters_dir().join("avatars")).unwrap();
+        std::fs::create_dir_all(store.characters_dir().join("imports")).unwrap();
+        let index = store.scan();
+        assert_eq!(index.folders, Vec::<String>::new());
+        assert_eq!(index.characters.len(), 1);
+    }
+
+    #[test]
+    fn the_character_order_survives_a_scan() {
+        let temp = TempDir::new("category-order");
+        let store = CharacterStore::new(&temp.0);
+        let a = store.create("A").unwrap();
+        let b = store.create("B").unwrap();
+        let c = store.create("C").unwrap();
+        assert!(store.move_in_order(c.id, -1).unwrap());
+        let names: Vec<String> = store
+            .scan()
+            .characters
+            .iter()
+            .map(|entry| entry.character.name().to_string())
+            .collect();
+        assert_eq!(names, vec!["A", "C", "B"]);
+        assert!(!store.move_in_order(a.id, -1).unwrap());
     }
 
     #[test]
