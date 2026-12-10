@@ -1667,7 +1667,7 @@ fn resolve_reference(
                     Ok(character) => {
                         link.resolved = Some(ResolvedLink::Character {
                             id: character.id,
-                            name: character.name.clone(),
+                            name: character.name().to_string(),
                         })
                     }
                     Err(reason) => link.problem = Some(reason),
@@ -1965,7 +1965,7 @@ fn resolve_character<'a>(
     }
     let matches: Vec<_> = characters
         .iter()
-        .filter(|entry| entry.character.name.eq_ignore_ascii_case(target))
+        .filter(|entry| entry.character.name().eq_ignore_ascii_case(target))
         .collect();
     match matches.len() {
         1 => Ok(&matches[0].character),

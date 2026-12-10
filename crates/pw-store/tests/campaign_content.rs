@@ -250,7 +250,7 @@ fn a_character_and_its_avatar_round_trip_and_make_a_token() {
     let avatar = store
         .set_avatar(&mut character, &portrait)
         .expect("the avatar");
-    let avatar_ref = character.avatar.as_deref().expect("an avatar path");
+    let avatar_ref = character.avatar().expect("an avatar path");
     assert!(avatar_ref.starts_with("characters/avatars/"));
     assert!(avatar_ref.ends_with(".png"));
     assert!(avatar.is_file());
@@ -276,7 +276,7 @@ fn a_character_and_its_avatar_round_trip_and_make_a_token() {
         .expect("the copied character");
     assert_eq!(copied, character);
     assert!(copy
-        .join(character.avatar.as_deref().expect("an avatar"))
+        .join(character.avatar().expect("an avatar"))
         .is_file());
 
     let token = store
@@ -291,7 +291,7 @@ fn a_character_and_its_avatar_round_trip_and_make_a_token() {
     assert_eq!(token.label, "Rowan");
     assert_eq!(
         token.image.as_ref().map(|image| image.as_str()),
-        character.avatar.as_deref()
+        character.avatar()
     );
 }
 
@@ -393,7 +393,7 @@ fn renaming_a_character_reports_notes_that_use_the_old_name() {
     assert_eq!(report.notes.len(), 1);
     assert_eq!(report.name, "Rowan the Grey");
     assert_eq!(
-        characters.load(character.id).unwrap().name,
+        characters.load(character.id).unwrap().name(),
         "Rowan the Grey"
     );
     assert_eq!(

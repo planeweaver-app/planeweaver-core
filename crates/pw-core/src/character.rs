@@ -4,14 +4,17 @@
 //! model here is the shared contract the desktop, the web client, the mobile
 //! companion and the tests agree on: it has no filesystem or UI dependency.
 //!
-//! # Format 2
+//! # Format 3
 //!
-//! The first format had `id`, `name`, `avatar` and a free list of
-//! `attributes`. Format 2 keeps all of those and adds the 5e sheet described in
-//! `docs/characters.md` §3. A format-1 file loads into this type with the
-//! defaults below; its `attributes` are never dropped. The computed formulas
-//! live here (§3.11), not in the editor, so every client gets the same
-//! arithmetic.
+//! A character is an ordered list of typed blocks. The `common` block holds
+//! the name, avatar, description and free attributes every character has,
+//! whatever the rules system. A system's sheet is another block: the built-in
+//! `dnd5e` block carries the format-2 sheet and its computed API unchanged.
+//! A block type this build does not know is kept as opaque JSON, shown
+//! read-only and never dropped.
+//!
+//! Format 1 (name, avatar, attributes) and format 2 (the 5e sheet) migrate on
+//! read. A format newer than this build is refused without rewriting the file.
 
 use std::collections::BTreeMap;
 
@@ -23,7 +26,7 @@ use crate::token::{Token, TokenSize};
 use crate::Point;
 
 /// The format this build writes.
-pub const CHARACTER_FORMAT: u16 = 2;
+pub const CHARACTER_FORMAT: u16 = 3;
 
 fn default_format() -> u16 {
     1
@@ -119,21 +122,309 @@ impl CharacterAttribute {
     }
 }
 
-/// A character in a campaign.
+/// The block type the core ships for what every character has.
+pub const COMMON_BLOCK_TYPE: &str = "common";
+/// The built-in D&D 5e sheet block.
+pub const DND5E_BLOCK_TYPE: &str = "dnd5e";
+/// A block that references a campaign note.
+pub const NOTES_BLOCK_TYPE: &str = "notes";
+
+/// The data every character has, whatever the rules system.
+///
+/// The name and avatar live here, not at the top of the file: a character is
+/// its blocks, and this is the block the core ships. `attributes` is the
+/// format-1 free list, kept for a v1 file and for a campaign's own fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Character {
-    /// Missing in the first format; 1 there, 2 here.
-    #[serde(default = "default_format")]
-    pub format: u16,
-    pub id: Uuid,
+pub struct CommonBlock {
+    #[serde(default)]
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
-    /// The first format's fields and the homebrew escape hatch. Never removed.
+    /// Free text or Markdown. The editor does not render it in this pass.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attributes: Vec<CharacterAttribute>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for CommonBlock {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            avatar: None,
+            description: String::new(),
+            attributes: Vec::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// The built-in D&D 5e block. The sheet and its computed API are unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dnd5eBlock {
     #[serde(default)]
     pub sheet: Sheet,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for Dnd5eBlock {
+    fn default() -> Self {
+        Self {
+            sheet: Sheet::default(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// A block that attaches a campaign note to the character.
+///
+/// The note is referenced by id; its body stays in the campaign's `notes/`
+/// tree, so the note and the character are edited in one place. A missing
+/// note is shown as missing, never copied into the character.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotesBlock {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<Uuid>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for NotesBlock {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            note: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// A block type this build does not know, kept exactly as it was read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnknownBlock {
+    pub block_type: String,
+    pub data: serde_json::Value,
+}
+
+/// One typed block in a character's ordered list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub id: Uuid,
+    /// A display title a person chose; empty means the type's own label.
+    pub title: String,
+    pub kind: BlockKind,
+    /// Unknown block-level keys, preserved across a read and a write.
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// What a block is. Unknown types are not an error: they are data this build
+/// can carry and show read-only.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BlockKind {
+    Common(CommonBlock),
+    Dnd5e(Dnd5eBlock),
+    Notes(NotesBlock),
+    Unknown(UnknownBlock),
+}
+
+impl BlockKind {
+    pub fn type_name(&self) -> &str {
+        match self {
+            Self::Common(_) => COMMON_BLOCK_TYPE,
+            Self::Dnd5e(_) => DND5E_BLOCK_TYPE,
+            Self::Notes(_) => NOTES_BLOCK_TYPE,
+            Self::Unknown(unknown) => &unknown.block_type,
+        }
+    }
+
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown(_))
+    }
+}
+
+impl Block {
+    pub fn new(id: Uuid, kind: BlockKind) -> Self {
+        Self {
+            id,
+            title: String::new(),
+            kind,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    pub fn new_common(common: CommonBlock) -> Self {
+        Self::new(Uuid::new_v4(), BlockKind::Common(common))
+    }
+
+    pub fn new_dnd5e(sheet: Sheet) -> Self {
+        Self::new(
+            Uuid::new_v4(),
+            BlockKind::Dnd5e(Dnd5eBlock {
+                sheet,
+                extra: BTreeMap::new(),
+            }),
+        )
+    }
+
+    pub fn new_notes(notes: NotesBlock) -> Self {
+        Self::new(Uuid::new_v4(), BlockKind::Notes(notes))
+    }
+
+    pub fn new_unknown(block_type: impl Into<String>, data: serde_json::Value) -> Self {
+        Self::new(
+            Uuid::new_v4(),
+            BlockKind::Unknown(UnknownBlock {
+                block_type: block_type.into(),
+                data,
+            }),
+        )
+    }
+
+    pub fn type_name(&self) -> &str {
+        self.kind.type_name()
+    }
+
+    pub fn is_known(&self) -> bool {
+        self.kind.is_known()
+    }
+
+    pub fn common(&self) -> Option<&CommonBlock> {
+        match &self.kind {
+            BlockKind::Common(common) => Some(common),
+            _ => None,
+        }
+    }
+
+    pub fn common_mut(&mut self) -> Option<&mut CommonBlock> {
+        match &mut self.kind {
+            BlockKind::Common(common) => Some(common),
+            _ => None,
+        }
+    }
+
+    pub fn dnd5e(&self) -> Option<&Dnd5eBlock> {
+        match &self.kind {
+            BlockKind::Dnd5e(dnd5e) => Some(dnd5e),
+            _ => None,
+        }
+    }
+
+    pub fn dnd5e_mut(&mut self) -> Option<&mut Dnd5eBlock> {
+        match &mut self.kind {
+            BlockKind::Dnd5e(dnd5e) => Some(dnd5e),
+            _ => None,
+        }
+    }
+
+    pub fn notes(&self) -> Option<&NotesBlock> {
+        match &self.kind {
+            BlockKind::Notes(notes) => Some(notes),
+            _ => None,
+        }
+    }
+
+    pub fn notes_mut(&mut self) -> Option<&mut NotesBlock> {
+        match &mut self.kind {
+            BlockKind::Notes(notes) => Some(notes),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for Block {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let data = match &self.kind {
+            BlockKind::Common(common) => serde_json::to_value(common)
+                .map_err(|error| serde::ser::Error::custom(error.to_string()))?,
+            BlockKind::Dnd5e(dnd5e) => serde_json::to_value(dnd5e)
+                .map_err(|error| serde::ser::Error::custom(error.to_string()))?,
+            BlockKind::Notes(notes) => serde_json::to_value(notes)
+                .map_err(|error| serde::ser::Error::custom(error.to_string()))?,
+            BlockKind::Unknown(unknown) => unknown.data.clone(),
+        };
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("type", self.kind.type_name())?;
+        if !self.title.is_empty() {
+            map.serialize_entry("title", &self.title)?;
+        }
+        map.serialize_entry("data", &data)?;
+        for (key, value) in &self.extra {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Deserialize)]
+struct BlockWire {
+    id: Uuid,
+    #[serde(rename = "type")]
+    block_type: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    data: serde_json::Value,
+    #[serde(default, flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for Block {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = BlockWire::deserialize(deserializer)?;
+        let unknown = || {
+            BlockKind::Unknown(UnknownBlock {
+                block_type: wire.block_type.clone(),
+                data: wire.data.clone(),
+            })
+        };
+        let kind = match wire.block_type.as_str() {
+            COMMON_BLOCK_TYPE => serde_json::from_value::<CommonBlock>(wire.data.clone())
+                .map(BlockKind::Common)
+                .unwrap_or_else(|_| unknown()),
+            DND5E_BLOCK_TYPE => serde_json::from_value::<Dnd5eBlock>(wire.data.clone())
+                .map(BlockKind::Dnd5e)
+                .unwrap_or_else(|_| unknown()),
+            NOTES_BLOCK_TYPE => serde_json::from_value::<NotesBlock>(wire.data.clone())
+                .map(BlockKind::Notes)
+                .unwrap_or_else(|_| unknown()),
+            _ => unknown(),
+        };
+        Ok(Self {
+            id: wire.id,
+            title: wire.title,
+            kind,
+            extra: wire.extra,
+        })
+    }
+}
+
+/// A character in a campaign: an ordered list of blocks.
+///
+/// The common block holds the name and avatar every character has; the D&D
+/// 5e block carries the format-2 sheet unchanged. A block type this build
+/// does not know stays in the list as an `UnknownBlock`, read-only in the
+/// editor and never dropped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Character {
+    /// Missing in the first format; 1 there, 2 for the sheet, 3 for blocks.
+    #[serde(default = "default_format")]
+    pub format: u16,
+    pub id: Uuid,
+    #[serde(default)]
+    pub blocks: Vec<Block>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<CharacterSource>,
     /// Per-character merge revision. Zero in a file that predates it.
@@ -149,10 +440,7 @@ impl Default for Character {
         Self {
             format: CHARACTER_FORMAT,
             id: Uuid::nil(),
-            name: String::new(),
-            avatar: None,
-            attributes: Vec::new(),
-            sheet: Sheet::default(),
+            blocks: Vec::new(),
             source: None,
             revision: Revision::default(),
             extra: BTreeMap::new(),
@@ -161,34 +449,141 @@ impl Default for Character {
 }
 
 impl Character {
-    /// A new character with an id, a name and an empty sheet.
+    /// A new character with a common block and an empty D&D block.
+    ///
+    /// The app's default system is D&D 5e, so a new character starts with
+    /// both blocks; the D&D block can be removed without touching the common
+    /// one. A v1 file migrates to the common block only.
     pub fn new(id: Uuid, name: impl Into<String>) -> Self {
         Self {
+            format: CHARACTER_FORMAT,
             id,
-            name: name.into(),
-            ..Self::default()
+            blocks: vec![
+                Block::new_common(CommonBlock {
+                    name: name.into(),
+                    ..CommonBlock::default()
+                }),
+                Block::new_dnd5e(Sheet::default()),
+            ],
+            source: None,
+            revision: Revision::default(),
+            extra: BTreeMap::new(),
         }
     }
 
-    /// The attribute with this key, if the sheet has one.
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    pub fn block(&self, index: usize) -> Option<&Block> {
+        self.blocks.get(index)
+    }
+
+    pub fn block_mut(&mut self, index: usize) -> Option<&mut Block> {
+        self.blocks.get_mut(index)
+    }
+
+    pub fn add_block(&mut self, block: Block) {
+        self.blocks.push(block);
+    }
+
+    pub fn remove_block(&mut self, index: usize) -> Option<Block> {
+        (index < self.blocks.len()).then(|| self.blocks.remove(index))
+    }
+
+    pub fn move_block(&mut self, index: usize, delta: isize) -> bool {
+        if index >= self.blocks.len() {
+            return false;
+        }
+        let target = (index as isize + delta).clamp(0, self.blocks.len() as isize - 1) as usize;
+        if target == index {
+            return false;
+        }
+        self.blocks.swap(index, target);
+        true
+    }
+
+    pub fn common(&self) -> Option<&CommonBlock> {
+        self.blocks.iter().find_map(Block::common)
+    }
+
+    pub fn common_mut(&mut self) -> Option<&mut CommonBlock> {
+        self.blocks.iter_mut().find_map(Block::common_mut)
+    }
+
+    /// The common block, created if a malformed file had none.
+    pub fn ensure_common(&mut self) -> &mut CommonBlock {
+        if self.blocks.iter().all(|block| block.common().is_none()) {
+            self.blocks.insert(0, Block::new_common(CommonBlock::default()));
+        }
+        self.blocks
+            .iter_mut()
+            .find_map(Block::common_mut)
+            .expect("a common block was just ensured")
+    }
+
+    pub fn dnd5e(&self) -> Option<&Dnd5eBlock> {
+        self.blocks.iter().find_map(Block::dnd5e)
+    }
+
+    pub fn dnd5e_mut(&mut self) -> Option<&mut Dnd5eBlock> {
+        self.blocks.iter_mut().find_map(Block::dnd5e_mut)
+    }
+
+    /// The built-in 5e sheet, when the character has that block.
+    pub fn sheet(&self) -> Option<&Sheet> {
+        self.dnd5e().map(|block| &block.sheet)
+    }
+
+    pub fn sheet_mut(&mut self) -> Option<&mut Sheet> {
+        self.dnd5e_mut().map(|block| &mut block.sheet)
+    }
+
+    pub fn name(&self) -> &str {
+        self.common().map(|common| common.name.as_str()).unwrap_or("")
+    }
+
+    pub fn set_name(&mut self, name: impl Into<String>) {
+        self.ensure_common().name = name.into();
+    }
+
+    pub fn avatar(&self) -> Option<&str> {
+        self.common().and_then(|common| common.avatar.as_deref())
+    }
+
+    pub fn set_avatar(&mut self, avatar: Option<String>) {
+        self.ensure_common().avatar = avatar;
+    }
+
+    /// The avatar as an asset reference, when the character has one.
+    pub fn avatar_asset(&self) -> Option<AssetRef> {
+        self.avatar().map(|avatar| AssetRef::new(avatar.to_string()))
+    }
+
+    pub fn attributes(&self) -> &[CharacterAttribute] {
+        self.common()
+            .map(|common| common.attributes.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn attributes_mut(&mut self) -> &mut Vec<CharacterAttribute> {
+        &mut self.ensure_common().attributes
+    }
+
+    /// The attribute with this key, if the common block has one.
     pub fn attribute(&self, key: &str) -> Option<&CharacterAttribute> {
-        self.attributes
-            .iter()
-            .find(|attribute| attribute.key == key)
+        self.attributes().iter().find(|attribute| attribute.key == key)
     }
 
     /// Set an attribute, replacing the value when the key already exists.
     pub fn set_attribute(&mut self, key: impl Into<String>, value: impl Into<AttributeValue>) {
         let key = key.into();
         let value = value.into();
-        if let Some(attribute) = self
-            .attributes
-            .iter_mut()
-            .find(|attribute| attribute.key == key)
-        {
+        let attributes = self.attributes_mut();
+        if let Some(attribute) = attributes.iter_mut().find(|attribute| attribute.key == key) {
             attribute.value = value;
         } else {
-            self.attributes.push(CharacterAttribute {
+            attributes.push(CharacterAttribute {
                 key,
                 value,
                 extra: BTreeMap::new(),
@@ -198,30 +593,23 @@ impl Character {
 
     /// Remove an attribute, returning its value when it was there.
     pub fn remove_attribute(&mut self, key: &str) -> Option<AttributeValue> {
-        let index = self
-            .attributes
+        let attributes = self.attributes_mut();
+        let index = attributes
             .iter()
             .position(|attribute| attribute.key == key)?;
-        Some(self.attributes.remove(index).value)
-    }
-
-    /// The avatar as an asset reference, when the character has one.
-    pub fn avatar_asset(&self) -> Option<AssetRef> {
-        self.avatar
-            .as_ref()
-            .map(|avatar| AssetRef::new(avatar.clone()))
+        Some(attributes.remove(index).value)
     }
 
     /// A token for this character at `position`.
     pub fn token_at(&self, token_id: Uuid, position: Point, size: TokenSize) -> Token {
         let mut token = Token::new(token_id, position, size);
-        token.label = self.name.clone();
+        token.label = self.name().to_string();
         token.character = Some(self.id);
         token.image = self.avatar_asset();
         token
     }
 
-    /// Read a file body, migrating format 1 and refusing a newer format.
+    /// Read a file body, migrating formats 1 and 2 and refusing a newer one.
     pub fn from_json(body: &str) -> Result<Self, CharacterParseError> {
         let value: serde_json::Value = serde_json::from_str(body)
             .map_err(|error| CharacterParseError::Json(error.to_string()))?;
@@ -236,11 +624,15 @@ impl Character {
                 supported: CHARACTER_FORMAT,
             });
         }
-        let mut character: Self = serde_json::from_value(value)
+        if format >= 3 {
+            let mut character: Self = serde_json::from_value(value)
+                .map_err(|error| CharacterParseError::Json(error.to_string()))?;
+            character.format = CHARACTER_FORMAT;
+            return Ok(character);
+        }
+        let legacy: LegacyCharacter = serde_json::from_value(value)
             .map_err(|error| CharacterParseError::Json(error.to_string()))?;
-        // v1 -> v2 is a no-op plus the format field: the attributes stay.
-        character.format = CHARACTER_FORMAT;
-        Ok(character)
+        Ok(legacy.into_blocks(format))
     }
 
     /// The exact bytes written to disk.
@@ -250,6 +642,51 @@ impl Character {
         let mut body = serde_json::to_string_pretty(&character).expect("a character serialises");
         body.push('\n');
         body
+    }
+}
+
+/// A format-1 or format-2 file, before blocks.
+#[derive(Debug, Deserialize)]
+struct LegacyCharacter {
+    id: Uuid,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    avatar: Option<String>,
+    #[serde(default)]
+    attributes: Vec<CharacterAttribute>,
+    #[serde(default)]
+    sheet: Sheet,
+    #[serde(default)]
+    source: Option<CharacterSource>,
+    #[serde(default)]
+    revision: Revision,
+    #[serde(default, flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl LegacyCharacter {
+    fn into_blocks(self, format: u16) -> Character {
+        let mut blocks = vec![Block::new_common(CommonBlock {
+            name: self.name,
+            avatar: self.avatar,
+            description: String::new(),
+            attributes: self.attributes,
+            extra: BTreeMap::new(),
+        })];
+        // Format 1 had no sheet; format 2 did. Only a v2 file gets the D&D
+        // block, so a v1 character keeps exactly what it had.
+        if format >= 2 {
+            blocks.push(Block::new_dnd5e(self.sheet));
+        }
+        Character {
+            format: CHARACTER_FORMAT,
+            id: self.id,
+            blocks,
+            source: self.source,
+            revision: self.revision,
+            extra: self.extra,
+        }
     }
 }
 
@@ -1664,22 +2101,24 @@ impl Character {
     /// The editor's warnings. Warnings never refuse a load or a save.
     pub fn validate(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        if self.name.trim().is_empty() {
+        if self.name().trim().is_empty() {
             issues.push(ValidationIssue::NameEmpty);
         }
+        let Some(sheet) = self.sheet() else {
+            return issues;
+        };
         for ability in Ability::ALL {
-            let score = self.sheet.abilities.score(ability);
+            let score = sheet.abilities.score(ability);
             if !(1..=30).contains(&score) {
                 issues.push(ValidationIssue::AbilityOutOfRange(ability, score));
             }
         }
-        for class in &self.sheet.classes {
+        for class in &sheet.classes {
             if class.level > 20 {
                 issues.push(ValidationIssue::ClassLevelOutOfRange(class.id, class.level));
             }
         }
-        let total: u32 = self
-            .sheet
+        let total: u32 = sheet
             .classes
             .iter()
             .map(|class| class.level as u32)
@@ -1687,20 +2126,20 @@ impl Character {
         if total > 20 {
             issues.push(ValidationIssue::TotalLevelOverTwenty(total.min(255) as u8));
         }
-        if self.sheet.hit_points.current < 0 || self.sheet.hit_points.temp < 0 {
+        if sheet.hit_points.current < 0 || sheet.hit_points.temp < 0 {
             issues.push(ValidationIssue::NegativeHitPoints);
         }
-        if self.sheet.hit_points.death_saves.successes > 3
-            || self.sheet.hit_points.death_saves.failures > 3
+        if sheet.hit_points.death_saves.successes > 3
+            || sheet.hit_points.death_saves.failures > 3
         {
             issues.push(ValidationIssue::DeathSavesOutOfRange);
         }
-        for spell in &self.sheet.spells {
+        for spell in &sheet.spells {
             if spell.level > 9 {
                 issues.push(ValidationIssue::SpellLevelOutOfRange(spell.id, spell.level));
             }
         }
-        for slot in &self.sheet.spell_slots {
+        for slot in &sheet.spell_slots {
             if slot.level == 0 || slot.level > 9 {
                 issues.push(ValidationIssue::SlotLevelOutOfRange(slot.id, slot.level));
             }
@@ -1708,9 +2147,9 @@ impl Character {
                 issues.push(ValidationIssue::SlotUsedOverMax(slot.id));
             }
         }
-        for source in &self.sheet.spellcasting {
+        for source in &sheet.spellcasting {
             if let Some(max) = source.prepared_max {
-                let prepared = self.sheet.prepared_count(source);
+                let prepared = sheet.prepared_count(source);
                 if prepared > max as usize {
                     issues.push(ValidationIssue::PreparedOverLimit(
                         source.id,
@@ -1720,10 +2159,10 @@ impl Character {
                 }
             }
         }
-        if self.sheet.attuned_count() > 3 {
-            issues.push(ValidationIssue::TooManyAttuned(self.sheet.attuned_count()));
+        if sheet.attuned_count() > 3 {
+            issues.push(ValidationIssue::TooManyAttuned(sheet.attuned_count()));
         }
-        for item in &self.sheet.inventory {
+        for item in &sheet.inventory {
             if item.quantity == 0 && item.weight_lb < 0.0 {
                 issues.push(ValidationIssue::NegativeQuantity(item.id));
             }
@@ -1732,7 +2171,7 @@ impl Character {
             }
         }
         let mut exhaustion = 0;
-        for condition in &self.sheet.conditions {
+        for condition in &sheet.conditions {
             if let Some(level) = condition.exhaustion {
                 exhaustion += 1;
                 if !(1..=6).contains(&level) {
@@ -1743,13 +2182,12 @@ impl Character {
         if exhaustion > 1 {
             issues.push(ValidationIssue::MultipleExhaustion);
         }
-        let dice: u32 = self
-            .sheet
+        let dice: u32 = sheet
             .hit_dice
             .iter()
             .map(|pool| pool.total as u32)
             .sum();
-        if !self.sheet.hit_dice.is_empty() && dice != total {
+        if !sheet.hit_dice.is_empty() && dice != total {
             issues.push(ValidationIssue::HitDiceMismatch(
                 dice.min(255) as u8,
                 total.min(255) as u8,
@@ -1765,7 +2203,7 @@ mod tests {
 
     fn fixture() -> Character {
         let mut character = Character::new(Uuid::new_v4(), "Rowan");
-        character.sheet.classes.push(ClassLevel {
+        character.sheet_mut().unwrap().classes.push(ClassLevel {
             id: Uuid::new_v4(),
             name: "Rogue".to_string(),
             subclass: String::new(),
@@ -1774,7 +2212,7 @@ mod tests {
             caster: CasterKind::None,
             extra: BTreeMap::new(),
         });
-        character.sheet.abilities = Abilities {
+        character.sheet_mut().unwrap().abilities = Abilities {
             strength: 10,
             dexterity: 16,
             constitution: 14,
@@ -1786,7 +2224,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v1_file_loads_and_saves_as_format_two_with_its_attributes() {
+    fn a_v1_file_loads_as_format_three_with_its_attributes() {
         let body = r#"{
             "id": "00000000-0000-0000-0000-000000000001",
             "name": "Old Rowan",
@@ -1796,13 +2234,58 @@ mod tests {
             ]
         }"#;
         let character = Character::from_json(body).unwrap();
-        assert_eq!(character.format, 2);
-        assert_eq!(character.name, "Old Rowan");
-        assert_eq!(character.attributes.len(), 2);
-        assert_eq!(character.sheet, Sheet::default());
+        assert_eq!(character.format, 3);
+        assert_eq!(character.name(), "Old Rowan");
+        assert_eq!(character.attributes().len(), 2);
+        assert!(character.sheet().is_none(), "v1 had no sheet");
         let round = Character::from_json(&character.to_json()).unwrap();
         assert_eq!(round, character);
-        assert!(character.to_json().contains("\"format\": 2"));
+        assert!(character.to_json().contains("\"format\": 3"));
+        assert!(character.to_json().contains("\"type\": \"common\""));
+    }
+
+    #[test]
+    fn a_v2_file_becomes_a_common_and_a_dnd5e_block() {
+        let body = r#"{
+            "format": 2,
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "Rowan",
+            "avatar": "characters/avatars/rowan.png",
+            "attributes": [
+                { "key": "Level", "value": { "type": "number", "value": 3 } }
+            ],
+            "sheet": { "abilities": { "dexterity": 16 } }
+        }"#;
+        let character = Character::from_json(body).unwrap();
+        assert_eq!(character.format, 3);
+        assert_eq!(character.name(), "Rowan");
+        assert_eq!(character.avatar(), Some("characters/avatars/rowan.png"));
+        assert_eq!(character.attributes().len(), 1);
+        let sheet = character.sheet().expect("the v2 sheet becomes a block");
+        assert_eq!(sheet.abilities.dexterity, 16);
+        assert_eq!(character.blocks().len(), 2);
+        assert_eq!(character.blocks()[0].type_name(), "common");
+        assert_eq!(character.blocks()[1].type_name(), "dnd5e");
+    }
+
+    #[test]
+    fn an_unknown_block_is_kept_as_opaque_json_and_survives_a_round_trip() {
+        let body = r#"{
+            "format": 3,
+            "id": "00000000-0000-0000-0000-000000000001",
+            "blocks": [
+                { "id": "00000000-0000-0000-0000-000000000002", "type": "common", "data": { "name": "Rowan" } },
+                { "id": "00000000-0000-0000-0000-000000000003", "type": "acme/widget", "title": "Widget", "data": { "size": 3, "tags": ["a", "b"] } }
+            ]
+        }"#;
+        let character = Character::from_json(body).unwrap();
+        assert_eq!(character.blocks().len(), 2);
+        assert_eq!(character.blocks()[1].type_name(), "acme/widget");
+        assert!(!character.blocks()[1].is_known());
+        let round = Character::from_json(&character.to_json()).unwrap();
+        assert_eq!(round, character);
+        assert!(round.to_json().contains("\"acme/widget\""));
+        assert!(round.to_json().contains("\"size\": 3"));
     }
 
     #[test]
@@ -1812,7 +2295,8 @@ mod tests {
             .extra
             .insert("plugin".to_string(), serde_json::json!({"kept": true}));
         character
-            .sheet
+            .sheet_mut()
+            .unwrap()
             .extra
             .insert("homebrew".to_string(), serde_json::json!(7));
         let mut item = Item {
@@ -1831,11 +2315,11 @@ mod tests {
         };
         item.extra
             .insert("source".to_string(), serde_json::json!("SRD"));
-        character.sheet.inventory.push(item);
+        character.sheet_mut().unwrap().inventory.push(item);
         let round = Character::from_json(&character.to_json()).unwrap();
         assert_eq!(round, character);
         assert_eq!(round.extra["plugin"]["kept"], true);
-        assert_eq!(round.sheet.inventory[0].extra["source"], "SRD");
+        assert_eq!(round.sheet().unwrap().inventory[0].extra["source"], "SRD");
     }
 
     #[test]
@@ -1858,14 +2342,14 @@ mod tests {
         let character =
             Character::from_json(r#"{"id": "00000000-0000-0000-0000-000000000001", "name": "X"}"#)
                 .unwrap();
-        assert_eq!(character.format, 2);
-        assert_eq!(character.sheet, Sheet::default());
+        assert_eq!(character.format, 3);
+        assert!(character.sheet().is_none(), "v1 had no sheet");
     }
 
     #[test]
     fn the_computed_values_match_the_document() {
         let mut character = fixture();
-        let sheet = &mut character.sheet;
+        let sheet = character.sheet_mut().unwrap();
         assert_eq!(sheet.level(), 5);
         assert_eq!(sheet.proficiency_bonus(), 3);
         assert_eq!(sheet.ability_modifier(Ability::Dexterity), 3);
@@ -1973,33 +2457,33 @@ mod tests {
     #[test]
     fn damage_healing_and_rests_follow_the_document() {
         let mut character = fixture();
-        character.sheet.hit_points = HitPoints {
+        character.sheet_mut().unwrap().hit_points = HitPoints {
             max: 24,
             current: 17,
             temp: 5,
             ..Default::default()
         };
-        character.sheet.hit_points.damage(8);
-        assert_eq!(character.sheet.hit_points.temp, 0);
-        assert_eq!(character.sheet.hit_points.current, 14);
-        character.sheet.hit_points.heal(100);
-        assert_eq!(character.sheet.hit_points.current, 24);
-        character.sheet.hit_points.damage(100);
-        assert_eq!(character.sheet.hit_points.current, 0);
-        assert_eq!(character.sheet.hit_points.band(), "down");
+        character.sheet_mut().unwrap().hit_points.damage(8);
+        assert_eq!(character.sheet_mut().unwrap().hit_points.temp, 0);
+        assert_eq!(character.sheet_mut().unwrap().hit_points.current, 14);
+        character.sheet_mut().unwrap().hit_points.heal(100);
+        assert_eq!(character.sheet_mut().unwrap().hit_points.current, 24);
+        character.sheet_mut().unwrap().hit_points.damage(100);
+        assert_eq!(character.sheet_mut().unwrap().hit_points.current, 0);
+        assert_eq!(character.sheet_mut().unwrap().hit_points.band(), "down");
 
-        character.sheet.hit_points.death_saves.successes = 4;
-        character.sheet.hit_points.death_saves.clamp();
-        assert_eq!(character.sheet.hit_points.death_saves.successes, 3);
-        character.sheet.hit_points.current = 24;
-        character.sheet.hit_dice.push(HitDicePool {
+        character.sheet_mut().unwrap().hit_points.death_saves.successes = 4;
+        character.sheet_mut().unwrap().hit_points.death_saves.clamp();
+        assert_eq!(character.sheet_mut().unwrap().hit_points.death_saves.successes, 3);
+        character.sheet_mut().unwrap().hit_points.current = 24;
+        character.sheet_mut().unwrap().hit_dice.push(HitDicePool {
             id: Uuid::new_v4(),
             die: Die::D8,
             total: 5,
             spent: 4,
             extra: BTreeMap::new(),
         });
-        character.sheet.spell_slots.push(SpellSlotLevel {
+        character.sheet_mut().unwrap().spell_slots.push(SpellSlotLevel {
             id: Uuid::new_v4(),
             kind: SlotKind::Spell,
             level: 1,
@@ -2007,7 +2491,7 @@ mod tests {
             used: 3,
             extra: BTreeMap::new(),
         });
-        character.sheet.resources.push(Resource {
+        character.sheet_mut().unwrap().resources.push(Resource {
             id: Uuid::new_v4(),
             name: "Ki".to_string(),
             max: 5,
@@ -2016,43 +2500,43 @@ mod tests {
             die: None,
             extra: BTreeMap::new(),
         });
-        character.sheet.concentration = Some(Concentration {
+        character.sheet_mut().unwrap().concentration = Some(Concentration {
             spell: "Bless".to_string(),
             note: String::new(),
         });
-        character.sheet.long_rest();
-        assert_eq!(character.sheet.hit_points.current, 24);
-        assert_eq!(character.sheet.hit_points.temp, 0);
-        assert_eq!(character.sheet.hit_dice[0].spent, 2);
-        assert_eq!(character.sheet.spell_slots[0].used, 0);
-        assert_eq!(character.sheet.resources[0].used, 0);
-        assert!(character.sheet.concentration.is_none());
-        assert_eq!(character.sheet.hit_points.death_saves.successes, 0);
+        character.sheet_mut().unwrap().long_rest();
+        assert_eq!(character.sheet_mut().unwrap().hit_points.current, 24);
+        assert_eq!(character.sheet_mut().unwrap().hit_points.temp, 0);
+        assert_eq!(character.sheet_mut().unwrap().hit_dice[0].spent, 2);
+        assert_eq!(character.sheet_mut().unwrap().spell_slots[0].used, 0);
+        assert_eq!(character.sheet_mut().unwrap().resources[0].used, 0);
+        assert!(character.sheet_mut().unwrap().concentration.is_none());
+        assert_eq!(character.sheet_mut().unwrap().hit_points.death_saves.successes, 0);
     }
 
     #[test]
     fn a_short_rest_refuses_more_dice_than_are_available() {
         let mut character = fixture();
         let pool = Uuid::new_v4();
-        character.sheet.hit_dice.push(HitDicePool {
+        character.sheet_mut().unwrap().hit_dice.push(HitDicePool {
             id: pool,
             die: Die::D8,
             total: 2,
             spent: 1,
             extra: BTreeMap::new(),
         });
-        assert!(character.sheet.short_rest(&[(pool, 2)], 0).is_err());
-        character.sheet.hit_points.max = 10;
-        character.sheet.hit_points.current = 4;
-        character.sheet.short_rest(&[(pool, 1)], 5).unwrap();
-        assert_eq!(character.sheet.hit_dice[0].spent, 2);
-        assert_eq!(character.sheet.hit_points.current, 9);
+        assert!(character.sheet_mut().unwrap().short_rest(&[(pool, 2)], 0).is_err());
+        character.sheet_mut().unwrap().hit_points.max = 10;
+        character.sheet_mut().unwrap().hit_points.current = 4;
+        character.sheet_mut().unwrap().short_rest(&[(pool, 1)], 5).unwrap();
+        assert_eq!(character.sheet_mut().unwrap().hit_dice[0].spent, 2);
+        assert_eq!(character.sheet_mut().unwrap().hit_points.current, 9);
     }
 
     #[test]
     fn the_explanations_name_the_terms_that_make_the_number() {
         let character = fixture();
-        let sheet = &character.sheet;
+        let sheet = character.sheet().unwrap();
         assert_eq!(
             sheet.ac_terms(),
             vec![
@@ -2141,12 +2625,12 @@ mod tests {
     #[test]
     fn validation_reports_the_documented_rules() {
         let mut character = fixture();
-        character.name = String::new();
-        character.sheet.abilities.strength = 42;
-        character.sheet.hit_points.current = -1;
-        character.sheet.hit_points.death_saves.failures = 4;
-        character.sheet.attacks.clear();
-        character.sheet.inventory = vec![Item {
+        character.set_name(String::new());
+        character.sheet_mut().unwrap().abilities.strength = 42;
+        character.sheet_mut().unwrap().hit_points.current = -1;
+        character.sheet_mut().unwrap().hit_points.death_saves.failures = 4;
+        character.sheet_mut().unwrap().attacks.clear();
+        character.sheet_mut().unwrap().inventory = vec![Item {
             id: Uuid::new_v4(),
             name: "Rope".to_string(),
             kind: "gear".to_string(),

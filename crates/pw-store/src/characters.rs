@@ -80,7 +80,7 @@ impl CharacterIndex {
     pub fn by_name(&self, name: &str) -> Vec<&CharacterEntry> {
         self.characters
             .iter()
-            .filter(|entry| entry.character.name.eq_ignore_ascii_case(name))
+            .filter(|entry| entry.character.name().eq_ignore_ascii_case(name))
             .collect()
     }
 }
@@ -206,9 +206,9 @@ impl CharacterStore {
         }
         index.characters.sort_by(|left, right| {
             left.character
-                .name
+                .name()
                 .to_lowercase()
-                .cmp(&right.character.name.to_lowercase())
+                .cmp(&right.character.name().to_lowercase())
                 .then_with(|| left.character.id.cmp(&right.character.id))
         });
         index
@@ -291,7 +291,7 @@ impl CharacterStore {
             path: source.to_path_buf(),
             reason: error.to_string(),
         })?;
-        character.avatar = Some(format!("{CHARACTERS_DIR}/{AVATARS_DIR}/{file_name}"));
+        character.set_avatar(Some(format!("{CHARACTERS_DIR}/{AVATARS_DIR}/{file_name}")));
         Ok(destination)
     }
 
@@ -326,7 +326,7 @@ impl CharacterStore {
         Ok(CharacterChangeReport {
             character: id,
             path,
-            name: character.name,
+            name: character.name().to_string(),
             notes,
             tokens,
         })
@@ -348,12 +348,12 @@ impl CharacterStore {
         }
         let mut character = self.load(id)?;
         let notes = collect_note_references(&self.campaign, &character, ReferenceMode::Rename);
-        character.name = new_name.to_string();
+        character.set_name(new_name);
         let path = self.save(&character)?;
         Ok(CharacterChangeReport {
             character: id,
             path,
-            name: character.name,
+            name: character.name().to_string(),
             notes,
             tokens: Vec::new(),
         })
@@ -377,7 +377,7 @@ fn collect_note_references(
     for entry in &index.notes {
         let mut reason = None;
         for raw in entry.note.frontmatter.characters() {
-            let by_name = raw.eq_ignore_ascii_case(&character.name);
+            let by_name = raw.eq_ignore_ascii_case(character.name());
             let by_id = raw == id;
             let dangling = match mode {
                 ReferenceMode::Delete => by_name || by_id,
@@ -393,7 +393,7 @@ fn collect_note_references(
                 if link.kind != LinkKind::Character {
                     continue;
                 }
-                let by_name = link.target.eq_ignore_ascii_case(&character.name);
+                let by_name = link.target.eq_ignore_ascii_case(character.name());
                 let by_id = link.target == id;
                 let dangling = match mode {
                     ReferenceMode::Delete => by_name || by_id,
@@ -580,12 +580,12 @@ mod tests {
         .unwrap();
 
         let character = store.load(id).unwrap();
-        assert_eq!(character.name, "Old Rowan");
-        assert_eq!(character.format, 2);
-        assert_eq!(character.attributes.len(), 1);
+        assert_eq!(character.name(), "Old Rowan");
+        assert_eq!(character.format, 3);
+        assert_eq!(character.attributes().len(), 1);
         let saved = store.save(&character).unwrap();
         let body = std::fs::read_to_string(saved).unwrap();
-        assert!(body.contains("\"format\": 2"));
+        assert!(body.contains("\"format\": 3"));
         assert!(body.contains("Old Rowan"));
     }
 
@@ -622,7 +622,7 @@ mod tests {
         )
         .unwrap();
         let mut character = store.load(id).unwrap();
-        character.name = "Rowan the Second".to_string();
+        character.set_name("Rowan the Second");
         store.save(&character).unwrap();
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(body.contains("Rowan the Second"));
@@ -641,7 +641,7 @@ mod tests {
         let report = store.rename(character.id, "Captain Rowan").unwrap();
         assert_eq!(report.character, character.id);
         assert_eq!(report.name, "Captain Rowan");
-        assert_eq!(store.load(character.id).unwrap().name, "Captain Rowan");
+        assert_eq!(store.load(character.id).unwrap().name(), "Captain Rowan");
         assert_eq!(store.path_for(character.id), path);
     }
 
