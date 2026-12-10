@@ -1690,12 +1690,33 @@ impl ThumbnailCache {
     /// Where this map's thumbnail would be cached, whether or not it is
     /// there yet.
     pub fn path_for(&self, map: &MapEntry) -> PathBuf {
-        self.root.join(format!("{}.png", self.key(map)))
+        self.path_for_file(&map.path, map.size, map.modified)
+    }
+
+    /// Where a file's thumbnail would be cached.
+    pub fn path_for_file(&self, path: &Path, size: u64, modified: Option<SystemTime>) -> PathBuf {
+        self.root
+            .join(format!("{}.png", self.key(path, size, modified)))
     }
 
     /// Return the map's thumbnail, generating and caching it if needed.
     pub fn thumbnail(&self, map: &MapEntry) -> Result<Thumbnail, ThumbnailError> {
-        let destination = self.path_for(map);
+        self.thumbnail_for_file(&map.path, map.size, map.modified)
+    }
+
+    /// Return a file's thumbnail, generating and caching it if needed.
+    ///
+    /// A campaign's media items use the same cache and the same key as its
+    /// maps: the key names the file, its size and its modification time, so
+    /// nothing that lives in a different folder can collide with it, and a
+    /// replaced file is rendered again wherever it is asked for.
+    pub fn thumbnail_for_file(
+        &self,
+        path: &Path,
+        size: u64,
+        modified: Option<SystemTime>,
+    ) -> Result<Thumbnail, ThumbnailError> {
+        let destination = self.path_for_file(path, size, modified);
         if destination.is_file() {
             if let Ok((width, height)) = image::image_dimensions(&destination) {
                 return Ok(Thumbnail {
@@ -1709,18 +1730,18 @@ impl ThumbnailCache {
             let _ = std::fs::remove_file(&destination);
         }
 
-        let reader = image::ImageReader::open(&map.path).map_err(|error| ThumbnailError::Read {
-            path: map.path.clone(),
+        let reader = image::ImageReader::open(path).map_err(|error| ThumbnailError::Read {
+            path: path.to_path_buf(),
             reason: error.to_string(),
         })?;
         let reader = reader
             .with_guessed_format()
             .map_err(|error| ThumbnailError::Read {
-                path: map.path.clone(),
+                path: path.to_path_buf(),
                 reason: error.to_string(),
             })?;
         let image = reader.decode().map_err(|error| ThumbnailError::Decode {
-            path: map.path.clone(),
+            path: path.to_path_buf(),
             source: error,
         })?;
         let (width, height) = fit(image.width(), image.height(), self.max_edge);
@@ -1763,13 +1784,12 @@ impl ThumbnailCache {
         })
     }
 
-    fn key(&self, map: &MapEntry) -> String {
+    fn key(&self, path: &Path, size: u64, modified: Option<SystemTime>) -> String {
         let mut hash = Fnv64::new();
         hash.write(b"planeweaver-thumbnail-v1");
-        hash.write(map.path.as_os_str().as_encoded_bytes());
-        hash.write(&map.size.to_le_bytes());
-        let modified = map
-            .modified
+        hash.write(path.as_os_str().as_encoded_bytes());
+        hash.write(&size.to_le_bytes());
+        let modified = modified
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);

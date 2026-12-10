@@ -25,9 +25,15 @@
 //! character per file, with its avatar and typed attributes, and reports what
 //! a delete or rename would leave dangling. [`vault`] imports an Obsidian
 //! vault into a campaign. All three are models with no window.
+//!
+//! [`media`] is the campaign's `media/` folder: a metadata-only scan of the
+//! pictures, animated GIFs and video a DM shows to the players, folder
+//! management for filing them, and an import that re-encodes stills to
+//! lossless WebP while copying animations and video unchanged.
 
 pub mod characters;
 pub mod library;
+pub mod media;
 pub mod notes;
 pub mod vault;
 
