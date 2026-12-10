@@ -134,7 +134,7 @@ pub const NOTES_BLOCK_TYPE: &str = "notes";
 /// The name and avatar live here, not at the top of the file: a character is
 /// its blocks, and this is the block the core ships. `attributes` is the
 /// format-1 free list, kept for a v1 file and for a campaign's own fields.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CommonBlock {
     #[serde(default)]
     pub name: String,
@@ -149,20 +149,8 @@ pub struct CommonBlock {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-impl Default for CommonBlock {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            avatar: None,
-            description: String::new(),
-            attributes: Vec::new(),
-            extra: BTreeMap::new(),
-        }
-    }
-}
-
 /// The built-in D&D 5e block. The sheet and its computed API are unchanged.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Dnd5eBlock {
     #[serde(default)]
     pub sheet: Sheet,
@@ -170,21 +158,12 @@ pub struct Dnd5eBlock {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-impl Default for Dnd5eBlock {
-    fn default() -> Self {
-        Self {
-            sheet: Sheet::default(),
-            extra: BTreeMap::new(),
-        }
-    }
-}
-
 /// A block that attaches a campaign note to the character.
 ///
 /// The note is referenced by id; its body stays in the campaign's `notes/`
 /// tree, so the note and the character are edited in one place. A missing
 /// note is shown as missing, never copied into the character.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NotesBlock {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
@@ -192,16 +171,6 @@ pub struct NotesBlock {
     pub note: Option<Uuid>,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-impl Default for NotesBlock {
-    fn default() -> Self {
-        Self {
-            title: String::new(),
-            note: None,
-            extra: BTreeMap::new(),
-        }
-    }
 }
 
 /// A block type this build does not know, kept exactly as it was read.
@@ -225,6 +194,10 @@ pub struct Block {
 /// What a block is. Unknown types are not an error: they are data this build
 /// can carry and show read-only.
 #[derive(Debug, Clone, PartialEq)]
+// The D&D block is large and stays inline: it is the serialized character
+// format and the public enum the desktop client constructs. Boxing it would
+// change that API for a size lint, so the variant keeps its shape.
+#[allow(clippy::large_enum_variant)]
 pub enum BlockKind {
     Common(CommonBlock),
     Dnd5e(Dnd5eBlock),

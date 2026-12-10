@@ -40,10 +40,6 @@ pub const PING_START_RADIUS: f32 = 12.0;
 /// screen size, not a map size, so it reads the same at any zoom.
 pub const PING_END_RADIUS: f32 = 38.0;
 
-/// The ring's stroke width is the renderer's, not a setting: the mark is a
-/// thin outline at every size, so a larger ring reaches farther without
-/// becoming a filled disc.
-
 /// The narrowest and widest final radius a person can ask for, in logical
 /// pixels. The narrowest is the radius the ring starts at, so every ping
 /// grows; the widest points at a whole room from a projector.
