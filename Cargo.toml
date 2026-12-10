@@ -39,7 +39,7 @@ pw-extension-api = { package = "planeweaver-extension-api", version = "0.1.0", p
 pw-extension-host = { package = "planeweaver-extension-host", version = "0.1.0", path = "crates/pw-extension-host" }
 
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 tracing = "0.1"
