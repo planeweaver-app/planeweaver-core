@@ -268,6 +268,12 @@ pub struct MapDocument {
     pub tokens: Vec<Token>,
     pub lights: Vec<LightSource>,
     pub ambience: Vec<AmbienceRegion>,
+    /// How this map draws a ping: its stroke width and colour.
+    ///
+    /// The ping itself is transient and never saved; its appearance is a map
+    /// property, so every window that shows the map draws the same ring.
+    #[serde(default)]
+    pub ping: crate::ping::PingStyle,
     /// Version of this document.
     pub revision: Revision,
     /// The revision of the fog as last published to players.
@@ -324,6 +330,7 @@ impl MapDocument {
             tokens: self.tokens.clone(),
             lights: self.lights.clone(),
             ambience: self.ambience.clone(),
+            ping: self.ping,
             revision: self.revision,
             published_fog: self.published_fog.clone(),
             published_tokens: self.published_tokens.clone(),
@@ -354,6 +361,7 @@ impl MapDocument {
             tokens: Vec::new(),
             lights: Vec::new(),
             ambience: Vec::new(),
+            ping: crate::ping::PingStyle::default(),
             revision: Revision::default(),
             published_fog: None,
             published_tokens: None,

@@ -288,10 +288,13 @@ pub enum DrawItem<'a> {
     /// A ping's expanding ring, on a map point.
     ///
     /// The radius is in logical screen pixels; the caller reads it from the
-    /// ping's age, so a backend never has to know what a ping is.
+    /// ping's age, so a backend never has to know what a ping is. `width` is
+    /// the ring's stroke in the same pixels: the settings panel may make it
+    /// thinner or thicker.
     Ping {
         centre: Point,
         radius: f32,
+        width: f32,
         color: Rgba,
     },
     /// One segment of a line, with a thickness in logical pixels.
@@ -434,6 +437,10 @@ pub struct Viewer {
     /// hands over the pings that are alive when the frame is built. The
     /// viewer reads their age from the ping itself, so both windows agree.
     pings: Vec<Ping>,
+    /// The ink a ping is drawn in, after the document's accent is resolved.
+    ping_color: Rgba,
+    /// The ping ring's stroke width in logical screen pixels.
+    ping_thickness: f32,
     /// The measurement to draw, when the DM has chosen to show it.
     measure: Option<Measurement>,
 }
@@ -444,6 +451,8 @@ impl Viewer {
             options,
             selected_tokens: Vec::new(),
             pings: Vec::new(),
+            ping_color: PING_COLOR,
+            ping_thickness: pw_core::ping::PING_THICKNESS,
             measure: None,
         }
     }
@@ -457,6 +466,17 @@ impl Viewer {
     /// Draw these transient pings above the map.
     pub fn with_pings(mut self, pings: impl IntoIterator<Item = Ping>) -> Self {
         self.pings = pings.into_iter().collect();
+        self
+    }
+
+    /// Draw pings in this ink and stroke width.
+    ///
+    /// The application resolves the document's ping style against the theme
+    /// accent before building a frame, so both windows pass the same two
+    /// values and neither has to know what a theme is.
+    pub fn with_ping_style(mut self, color: Rgba, thickness: f32) -> Self {
+        self.ping_color = color;
+        self.ping_thickness = thickness;
         self
     }
 
@@ -701,7 +721,8 @@ impl Viewer {
             items.push(DrawItem::Ping {
                 centre: projection.map_to_screen(ping.point),
                 radius: ping.radius(now),
-                color: PING_COLOR.with_alpha(ping.opacity(now)),
+                width: self.ping_thickness,
+                color: self.ping_color.with_alpha(ping.opacity(now)),
             });
         }
         if let Some(measurement) = self.measure {
@@ -1410,8 +1431,9 @@ mod tests {
                 DrawItem::Ping {
                     centre,
                     radius,
+                    width,
                     color,
-                } => Some((*centre, *radius, *color)),
+                } => Some((*centre, *radius, *width, *color)),
                 _ => None,
             })
             .expect("the ping is in the draw list");
@@ -1420,8 +1442,34 @@ mod tests {
             (ring.1 - pw_core::ping::PING_START_RADIUS).abs() < 1.5,
             "the ring starts at its tuned radius"
         );
-        assert_eq!((ring.2.r, ring.2.g, ring.2.b), (1.0, 0.0, 0.0));
-        assert!(ring.2.a > 0.9, "and starts opaque");
+        assert_eq!(
+            ring.2,
+            pw_core::ping::PING_THICKNESS,
+            "the viewer's default stroke is the tuned one"
+        );
+        assert_eq!((ring.3.r, ring.3.g, ring.3.b), (1.0, 0.0, 0.0));
+        assert!(ring.3.a > 0.9, "and starts opaque");
+
+        // The map's own style reaches the draw list, in both views.
+        for player_view in [false, true] {
+            let styled = Viewer::new(ViewOptions {
+                player_view,
+                ..Default::default()
+            })
+            .with_pings([ping])
+            .with_ping_style(Rgba::new(0.0, 1.0, 0.0, 1.0), 5.0)
+            .build(&map, &projection());
+            let ring = styled
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    DrawItem::Ping { width, color, .. } => Some((*width, *color)),
+                    _ => None,
+                })
+                .expect("the styled ping");
+            assert_eq!(ring.0, 5.0);
+            assert_eq!((ring.1.r, ring.1.g, ring.1.b), (0.0, 1.0, 0.0));
+        }
 
         // An expired ping produces nothing at all.
         let expired = pw_core::ping::Ping {

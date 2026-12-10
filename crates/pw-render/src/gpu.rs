@@ -765,6 +765,7 @@ impl Renderer {
                 DrawItem::Ping {
                     centre,
                     radius,
+                    width,
                     color,
                 } => {
                     self.ensure_white();
@@ -782,7 +783,9 @@ impl Renderer {
                             b: color.b,
                             a: color.a,
                         },
-                        grid: (0.0, 0.0, 0.0),
+                        // The ring's stroke relative to its radius, as the
+                        // shader's inner edge.
+                        grid: ((*width / radius.max(1.0)).clamp(0.0, 1.0), 0.0, 0.0),
                         rotation: 0.0,
                         atlas: None,
                         key: WHITE_KEY.to_string(),
@@ -1820,6 +1823,7 @@ mod tests {
                 pw_viewer::DrawItem::Ping {
                     centre: pw_core::Point::new(200.0, 200.0),
                     radius: 80.0,
+                    width: 8.0,
                     color: pw_viewer::Rgba::new(1.0, 0.0, 0.0, 1.0),
                 },
                 pw_viewer::DrawItem::Circle {

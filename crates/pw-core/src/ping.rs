@@ -13,6 +13,9 @@
 
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
+use crate::token::TokenColor;
 use crate::Point;
 use uuid::Uuid;
 
@@ -36,6 +39,66 @@ pub const PING_START_RADIUS: f32 = 12.0;
 /// the original, while still small enough to point at one square. It is a
 /// screen size, not a map size, so it reads the same at any zoom.
 pub const PING_END_RADIUS: f32 = 38.0;
+
+/// The ring's stroke width, in logical screen pixels.
+///
+/// The ring is a mark, not an area: about two pixels reads from across a
+/// table and still leaves the map visible inside it. Settings can make it
+/// thinner or thicker; [`PingStyle`] carries the choice.
+pub const PING_THICKNESS: f32 = 2.0;
+
+/// The narrowest and widest ring a person can ask for, in logical pixels.
+pub const PING_MIN_THICKNESS: f32 = 1.0;
+pub const PING_MAX_THICKNESS: f32 = 8.0;
+
+/// A map's ping appearance, saved with the document.
+///
+/// The mark itself is transient and never saved; how it looks is a property
+/// of the map, like its grid and measure unit, so opening the map on another
+/// machine draws the same ring.
+///
+/// `color` is `None` for the theme's own accent. A theme accent follows the
+/// theme; a chosen colour stays exactly as chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PingStyle {
+    #[serde(default = "default_ping_thickness")]
+    pub thickness: f32,
+    #[serde(default)]
+    pub color: Option<TokenColor>,
+}
+
+/// The default stroke width, for a session written before pings had a style.
+fn default_ping_thickness() -> f32 {
+    PING_THICKNESS
+}
+
+impl Default for PingStyle {
+    fn default() -> Self {
+        Self {
+            thickness: PING_THICKNESS,
+            color: None,
+        }
+    }
+}
+
+impl PingStyle {
+    /// The stroke width clamped to the range the settings panel offers.
+    ///
+    /// A hand-edited session or an older build cannot make the ring a filled
+    /// disc or an invisible hairline.
+    pub fn thickness(&self) -> f32 {
+        if self.thickness.is_finite() {
+            self.thickness.clamp(PING_MIN_THICKNESS, PING_MAX_THICKNESS)
+        } else {
+            PING_THICKNESS
+        }
+    }
+
+    /// The colour to draw, given the theme's accent.
+    pub fn color_or(&self, accent: TokenColor) -> TokenColor {
+        self.color.unwrap_or(accent)
+    }
+}
 
 /// One transient ping on the map.
 ///
@@ -226,5 +289,46 @@ mod tests {
         pings.add(Point::new(1.0, 2.0), now);
         pings.clear();
         assert!(pings.is_empty(now));
+    }
+
+    #[test]
+    fn a_ping_style_defaults_to_the_tuned_ring_and_the_accent() {
+        let style = PingStyle::default();
+        assert_eq!(style.thickness, PING_THICKNESS);
+        assert_eq!(style.thickness(), 2.0);
+        assert_eq!(style.color, None, "no colour is the theme's accent");
+        assert_eq!(
+            style.color_or(TokenColor::new(10, 20, 30)),
+            TokenColor::new(10, 20, 30)
+        );
+
+        let chosen = PingStyle {
+            thickness: 5.5,
+            color: Some(TokenColor::new(200, 30, 40)),
+        };
+        assert_eq!(chosen.thickness(), 5.5);
+        assert_eq!(
+            chosen.color_or(TokenColor::WHITE),
+            TokenColor::new(200, 30, 40)
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_ping_thickness_is_clamped() {
+        let thin = PingStyle {
+            thickness: -4.0,
+            ..PingStyle::default()
+        };
+        assert_eq!(thin.thickness(), PING_MIN_THICKNESS);
+        let wide = PingStyle {
+            thickness: 90.0,
+            ..PingStyle::default()
+        };
+        assert_eq!(wide.thickness(), PING_MAX_THICKNESS);
+        let broken = PingStyle {
+            thickness: f32::NAN,
+            ..PingStyle::default()
+        };
+        assert_eq!(broken.thickness(), PING_THICKNESS);
     }
 }
