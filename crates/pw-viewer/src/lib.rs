@@ -288,13 +288,11 @@ pub enum DrawItem<'a> {
     /// A ping's expanding ring, on a map point.
     ///
     /// The radius is in logical screen pixels; the caller reads it from the
-    /// ping's age, so a backend never has to know what a ping is. `width` is
-    /// the ring's stroke in the same pixels: the settings panel may make it
-    /// thinner or thicker.
+    /// ping's age and the map's chosen reach, so a backend never has to know
+    /// what a ping is.
     Ping {
         centre: Point,
         radius: f32,
-        width: f32,
         color: Rgba,
     },
     /// One segment of a line, with a thickness in logical pixels.
@@ -439,8 +437,8 @@ pub struct Viewer {
     pings: Vec<Ping>,
     /// The ink a ping is drawn in, after the document's accent is resolved.
     ping_color: Rgba,
-    /// The ping ring's stroke width in logical screen pixels.
-    ping_thickness: f32,
+    /// The ping ring's final radius in logical screen pixels.
+    ping_size: f32,
     /// The measurement to draw, when the DM has chosen to show it.
     measure: Option<Measurement>,
 }
@@ -452,7 +450,7 @@ impl Viewer {
             selected_tokens: Vec::new(),
             pings: Vec::new(),
             ping_color: PING_COLOR,
-            ping_thickness: pw_core::ping::PING_THICKNESS,
+            ping_size: pw_core::ping::PING_END_RADIUS,
             measure: None,
         }
     }
@@ -469,14 +467,14 @@ impl Viewer {
         self
     }
 
-    /// Draw pings in this ink and stroke width.
+    /// Draw pings in this ink, reaching this final radius.
     ///
     /// The application resolves the document's ping style against the theme
-    /// accent before building a frame, so both windows pass the same two
-    /// values and neither has to know what a theme is.
-    pub fn with_ping_style(mut self, color: Rgba, thickness: f32) -> Self {
+    /// before building a frame, so both windows pass the same two values and
+    /// neither has to know what a theme is.
+    pub fn with_ping_style(mut self, color: Rgba, size: f32) -> Self {
         self.ping_color = color;
-        self.ping_thickness = thickness;
+        self.ping_size = size;
         self
     }
 
@@ -720,8 +718,7 @@ impl Viewer {
             }
             items.push(DrawItem::Ping {
                 centre: projection.map_to_screen(ping.point),
-                radius: ping.radius(now),
-                width: self.ping_thickness,
+                radius: ping.radius_at(now, self.ping_size),
                 color: self.ping_color.with_alpha(ping.opacity(now)),
             });
         }
@@ -1431,9 +1428,8 @@ mod tests {
                 DrawItem::Ping {
                     centre,
                     radius,
-                    width,
                     color,
-                } => Some((*centre, *radius, *width, *color)),
+                } => Some((*centre, *radius, *color)),
                 _ => None,
             })
             .expect("the ping is in the draw list");
@@ -1442,32 +1438,35 @@ mod tests {
             (ring.1 - pw_core::ping::PING_START_RADIUS).abs() < 1.5,
             "the ring starts at its tuned radius"
         );
-        assert_eq!(
-            ring.2,
-            pw_core::ping::PING_THICKNESS,
-            "the viewer's default stroke is the tuned one"
-        );
-        assert_eq!((ring.3.r, ring.3.g, ring.3.b), (1.0, 0.0, 0.0));
-        assert!(ring.3.a > 0.9, "and starts opaque");
+        assert_eq!((ring.2.r, ring.2.g, ring.2.b), (1.0, 0.0, 0.0));
+        assert!(ring.2.a > 0.9, "and starts opaque");
 
-        // The map's own style reaches the draw list, in both views.
+        // The map's own size reaches the draw list, in both views: halfway
+        // through its life an 80-pixel ring is halfway from 12 to 80.
+        let halfway = pw_core::ping::Ping {
+            born: now - pw_core::ping::PING_LIFETIME / 2,
+            ..ping
+        };
         for player_view in [false, true] {
             let styled = Viewer::new(ViewOptions {
                 player_view,
                 ..Default::default()
             })
-            .with_pings([ping])
-            .with_ping_style(Rgba::new(0.0, 1.0, 0.0, 1.0), 5.0)
+            .with_pings([halfway])
+            .with_ping_style(Rgba::new(0.0, 1.0, 0.0, 1.0), 80.0)
             .build(&map, &projection());
             let ring = styled
                 .items
                 .iter()
                 .find_map(|item| match item {
-                    DrawItem::Ping { width, color, .. } => Some((*width, *color)),
+                    DrawItem::Ping { radius, color, .. } => Some((*radius, *color)),
                     _ => None,
                 })
                 .expect("the styled ping");
-            assert_eq!(ring.0, 5.0);
+            assert!(
+                (ring.0 - (pw_core::ping::PING_START_RADIUS + 80.0) / 2.0).abs() < 2.0,
+                "the ring reaches the map's chosen size"
+            );
             assert_eq!((ring.1.r, ring.1.g, ring.1.b), (0.0, 1.0, 0.0));
         }
 

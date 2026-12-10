@@ -159,12 +159,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     if (kind == KIND_PING) {
         // A ping: a thin ring around the point. The caller grows the
-        // rectangle and fades the colour; this only cuts the hole. `params.y`
-        // is the stroke's width relative to the radius, so the settings
-        // panel can make the ring thicker or thinner without a new shader.
+        // rectangle and fades the colour; this only cuts the hole, as the
+        // original's `ringBufferGeometry` does.
         let distance = length(in.uv - vec2<f32>(0.5, 0.5));
-        let band_ratio = clamp(item.params.y, 0.0, 1.0);
-        let inner = f32(0.5) - band_ratio * f32(0.5);
+        let inner = f32(0.46);
         let outer = f32(0.5);
         let band = smoothstep(inner - 0.03, inner, distance)
             * (1.0 - smoothstep(outer - 0.01, outer, distance));

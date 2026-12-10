@@ -40,16 +40,15 @@ pub const PING_START_RADIUS: f32 = 12.0;
 /// screen size, not a map size, so it reads the same at any zoom.
 pub const PING_END_RADIUS: f32 = 38.0;
 
-/// The ring's stroke width, in logical screen pixels.
-///
-/// The ring is a mark, not an area: about two pixels reads from across a
-/// table and still leaves the map visible inside it. Settings can make it
-/// thinner or thicker; [`PingStyle`] carries the choice.
-pub const PING_THICKNESS: f32 = 2.0;
+/// The ring's stroke width is the renderer's, not a setting: the mark is a
+/// thin outline at every size, so a larger ring reaches farther without
+/// becoming a filled disc.
 
-/// The narrowest and widest ring a person can ask for, in logical pixels.
-pub const PING_MIN_THICKNESS: f32 = 1.0;
-pub const PING_MAX_THICKNESS: f32 = 8.0;
+/// The narrowest and widest final radius a person can ask for, in logical
+/// pixels. The narrowest is the radius the ring starts at, so every ping
+/// grows; the widest points at a whole room from a projector.
+pub const PING_MIN_RADIUS: f32 = PING_START_RADIUS;
+pub const PING_MAX_RADIUS: f32 = 120.0;
 
 /// A map's ping appearance, saved with the document.
 ///
@@ -57,40 +56,47 @@ pub const PING_MAX_THICKNESS: f32 = 8.0;
 /// of the map, like its grid and measure unit, so opening the map on another
 /// machine draws the same ring.
 ///
-/// `color` is `None` for the theme's own accent. A theme accent follows the
-/// theme; a chosen colour stays exactly as chosen.
+/// `thickness` is the ring's **final radius** in logical pixels, the size it
+/// reaches as it fades. It is called thickness because that is the word the
+/// settings panel uses for the mark's reach. `color` is `None` for the
+/// theme's own accent; the default is the red the original renderer used.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PingStyle {
     #[serde(default = "default_ping_thickness")]
     pub thickness: f32,
-    #[serde(default)]
+    #[serde(default = "default_ping_color")]
     pub color: Option<TokenColor>,
 }
 
-/// The default stroke width, for a session written before pings had a style.
+/// The default final radius, for a session written before pings had a style.
 fn default_ping_thickness() -> f32 {
-    PING_THICKNESS
+    PING_END_RADIUS
+}
+
+/// The red the original renderer drew, kept as the default.
+fn default_ping_color() -> Option<TokenColor> {
+    Some(TokenColor::RED)
 }
 
 impl Default for PingStyle {
     fn default() -> Self {
         Self {
-            thickness: PING_THICKNESS,
-            color: None,
+            thickness: PING_END_RADIUS,
+            color: default_ping_color(),
         }
     }
 }
 
 impl PingStyle {
-    /// The stroke width clamped to the range the settings panel offers.
+    /// The final radius clamped to the range the settings panel offers.
     ///
-    /// A hand-edited session or an older build cannot make the ring a filled
-    /// disc or an invisible hairline.
+    /// A hand-edited session or an older build cannot make the ring shrink
+    /// as it grows or fill the room.
     pub fn thickness(&self) -> f32 {
         if self.thickness.is_finite() {
-            self.thickness.clamp(PING_MIN_THICKNESS, PING_MAX_THICKNESS)
+            self.thickness.clamp(PING_MIN_RADIUS, PING_MAX_RADIUS)
         } else {
-            PING_THICKNESS
+            PING_END_RADIUS
         }
     }
 
@@ -131,8 +137,16 @@ impl Ping {
 
     /// The ring's radius at `now`, in logical screen pixels.
     pub fn radius(&self, now: Instant) -> f32 {
+        self.radius_at(now, PING_END_RADIUS)
+    }
+
+    /// The ring's radius at `now`, reaching `end` as it expires.
+    ///
+    /// The map's ping style carries `end`; both windows read the same ping
+    /// and the same style, so they draw the same growing ring.
+    pub fn radius_at(&self, now: Instant, end: f32) -> f32 {
         let progress = self.progress(now);
-        PING_START_RADIUS + (PING_END_RADIUS - PING_START_RADIUS) * progress
+        PING_START_RADIUS + (end.max(PING_MIN_RADIUS) - PING_START_RADIUS) * progress
     }
 
     /// The ring's opacity at `now`: fully opaque when it appears, gone when
@@ -292,21 +306,32 @@ mod tests {
     }
 
     #[test]
-    fn a_ping_style_defaults_to_the_tuned_ring_and_the_accent() {
+    fn a_ping_style_defaults_to_the_tuned_ring_in_the_original_red() {
         let style = PingStyle::default();
-        assert_eq!(style.thickness, PING_THICKNESS);
-        assert_eq!(style.thickness(), 2.0);
-        assert_eq!(style.color, None, "no colour is the theme's accent");
+        assert_eq!(style.thickness, PING_END_RADIUS);
+        assert_eq!(style.thickness(), 38.0);
         assert_eq!(
-            style.color_or(TokenColor::new(10, 20, 30)),
+            style.color,
+            Some(TokenColor::RED),
+            "the original renderer's red is the default"
+        );
+        assert_eq!(style.color_or(TokenColor::new(10, 20, 30)), TokenColor::RED);
+
+        // The theme accent stays one of the choices, and a chosen colour is
+        // kept exactly.
+        let accent = PingStyle {
+            color: None,
+            ..PingStyle::default()
+        };
+        assert_eq!(
+            accent.color_or(TokenColor::new(10, 20, 30)),
             TokenColor::new(10, 20, 30)
         );
-
         let chosen = PingStyle {
-            thickness: 5.5,
+            thickness: 60.0,
             color: Some(TokenColor::new(200, 30, 40)),
         };
-        assert_eq!(chosen.thickness(), 5.5);
+        assert_eq!(chosen.thickness(), 60.0);
         assert_eq!(
             chosen.color_or(TokenColor::WHITE),
             TokenColor::new(200, 30, 40)
@@ -319,16 +344,33 @@ mod tests {
             thickness: -4.0,
             ..PingStyle::default()
         };
-        assert_eq!(thin.thickness(), PING_MIN_THICKNESS);
+        assert_eq!(thin.thickness(), PING_MIN_RADIUS);
         let wide = PingStyle {
-            thickness: 90.0,
+            thickness: 900.0,
             ..PingStyle::default()
         };
-        assert_eq!(wide.thickness(), PING_MAX_THICKNESS);
+        assert_eq!(wide.thickness(), PING_MAX_RADIUS);
         let broken = PingStyle {
             thickness: f32::NAN,
             ..PingStyle::default()
         };
-        assert_eq!(broken.thickness(), PING_THICKNESS);
+        assert_eq!(broken.thickness(), PING_END_RADIUS);
+    }
+
+    #[test]
+    fn the_ring_reaches_the_maps_chosen_size() {
+        let born = Instant::now();
+        let ping = Ping {
+            id: Uuid::new_v4(),
+            point: Point::new(0.0, 0.0),
+            born,
+        };
+        assert_eq!(ping.radius_at(born, 80.0), PING_START_RADIUS);
+        assert!((ping.radius_at(born + PING_LIFETIME, 80.0) - 80.0).abs() < 1e-4);
+        assert!(
+            (ping.radius_at(born + PING_LIFETIME / 2, 80.0) - (PING_START_RADIUS + 80.0) / 2.0)
+                .abs()
+                < 1e-4
+        );
     }
 }
