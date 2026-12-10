@@ -514,7 +514,8 @@ impl Character {
     /// The common block, created if a malformed file had none.
     pub fn ensure_common(&mut self) -> &mut CommonBlock {
         if self.blocks.iter().all(|block| block.common().is_none()) {
-            self.blocks.insert(0, Block::new_common(CommonBlock::default()));
+            self.blocks
+                .insert(0, Block::new_common(CommonBlock::default()));
         }
         self.blocks
             .iter_mut()
@@ -540,7 +541,9 @@ impl Character {
     }
 
     pub fn name(&self) -> &str {
-        self.common().map(|common| common.name.as_str()).unwrap_or("")
+        self.common()
+            .map(|common| common.name.as_str())
+            .unwrap_or("")
     }
 
     pub fn set_name(&mut self, name: impl Into<String>) {
@@ -557,7 +560,8 @@ impl Character {
 
     /// The avatar as an asset reference, when the character has one.
     pub fn avatar_asset(&self) -> Option<AssetRef> {
-        self.avatar().map(|avatar| AssetRef::new(avatar.to_string()))
+        self.avatar()
+            .map(|avatar| AssetRef::new(avatar.to_string()))
     }
 
     pub fn attributes(&self) -> &[CharacterAttribute] {
@@ -572,7 +576,9 @@ impl Character {
 
     /// The attribute with this key, if the common block has one.
     pub fn attribute(&self, key: &str) -> Option<&CharacterAttribute> {
-        self.attributes().iter().find(|attribute| attribute.key == key)
+        self.attributes()
+            .iter()
+            .find(|attribute| attribute.key == key)
     }
 
     /// Set an attribute, replacing the value when the key already exists.
@@ -2118,20 +2124,14 @@ impl Character {
                 issues.push(ValidationIssue::ClassLevelOutOfRange(class.id, class.level));
             }
         }
-        let total: u32 = sheet
-            .classes
-            .iter()
-            .map(|class| class.level as u32)
-            .sum();
+        let total: u32 = sheet.classes.iter().map(|class| class.level as u32).sum();
         if total > 20 {
             issues.push(ValidationIssue::TotalLevelOverTwenty(total.min(255) as u8));
         }
         if sheet.hit_points.current < 0 || sheet.hit_points.temp < 0 {
             issues.push(ValidationIssue::NegativeHitPoints);
         }
-        if sheet.hit_points.death_saves.successes > 3
-            || sheet.hit_points.death_saves.failures > 3
-        {
+        if sheet.hit_points.death_saves.successes > 3 || sheet.hit_points.death_saves.failures > 3 {
             issues.push(ValidationIssue::DeathSavesOutOfRange);
         }
         for spell in &sheet.spells {
@@ -2182,11 +2182,7 @@ impl Character {
         if exhaustion > 1 {
             issues.push(ValidationIssue::MultipleExhaustion);
         }
-        let dice: u32 = sheet
-            .hit_dice
-            .iter()
-            .map(|pool| pool.total as u32)
-            .sum();
+        let dice: u32 = sheet.hit_dice.iter().map(|pool| pool.total as u32).sum();
         if !sheet.hit_dice.is_empty() && dice != total {
             issues.push(ValidationIssue::HitDiceMismatch(
                 dice.min(255) as u8,
@@ -2472,9 +2468,27 @@ mod tests {
         assert_eq!(character.sheet_mut().unwrap().hit_points.current, 0);
         assert_eq!(character.sheet_mut().unwrap().hit_points.band(), "down");
 
-        character.sheet_mut().unwrap().hit_points.death_saves.successes = 4;
-        character.sheet_mut().unwrap().hit_points.death_saves.clamp();
-        assert_eq!(character.sheet_mut().unwrap().hit_points.death_saves.successes, 3);
+        character
+            .sheet_mut()
+            .unwrap()
+            .hit_points
+            .death_saves
+            .successes = 4;
+        character
+            .sheet_mut()
+            .unwrap()
+            .hit_points
+            .death_saves
+            .clamp();
+        assert_eq!(
+            character
+                .sheet_mut()
+                .unwrap()
+                .hit_points
+                .death_saves
+                .successes,
+            3
+        );
         character.sheet_mut().unwrap().hit_points.current = 24;
         character.sheet_mut().unwrap().hit_dice.push(HitDicePool {
             id: Uuid::new_v4(),
@@ -2483,14 +2497,18 @@ mod tests {
             spent: 4,
             extra: BTreeMap::new(),
         });
-        character.sheet_mut().unwrap().spell_slots.push(SpellSlotLevel {
-            id: Uuid::new_v4(),
-            kind: SlotKind::Spell,
-            level: 1,
-            max: 4,
-            used: 3,
-            extra: BTreeMap::new(),
-        });
+        character
+            .sheet_mut()
+            .unwrap()
+            .spell_slots
+            .push(SpellSlotLevel {
+                id: Uuid::new_v4(),
+                kind: SlotKind::Spell,
+                level: 1,
+                max: 4,
+                used: 3,
+                extra: BTreeMap::new(),
+            });
         character.sheet_mut().unwrap().resources.push(Resource {
             id: Uuid::new_v4(),
             name: "Ki".to_string(),
@@ -2511,7 +2529,15 @@ mod tests {
         assert_eq!(character.sheet_mut().unwrap().spell_slots[0].used, 0);
         assert_eq!(character.sheet_mut().unwrap().resources[0].used, 0);
         assert!(character.sheet_mut().unwrap().concentration.is_none());
-        assert_eq!(character.sheet_mut().unwrap().hit_points.death_saves.successes, 0);
+        assert_eq!(
+            character
+                .sheet_mut()
+                .unwrap()
+                .hit_points
+                .death_saves
+                .successes,
+            0
+        );
     }
 
     #[test]
@@ -2525,10 +2551,18 @@ mod tests {
             spent: 1,
             extra: BTreeMap::new(),
         });
-        assert!(character.sheet_mut().unwrap().short_rest(&[(pool, 2)], 0).is_err());
+        assert!(character
+            .sheet_mut()
+            .unwrap()
+            .short_rest(&[(pool, 2)], 0)
+            .is_err());
         character.sheet_mut().unwrap().hit_points.max = 10;
         character.sheet_mut().unwrap().hit_points.current = 4;
-        character.sheet_mut().unwrap().short_rest(&[(pool, 1)], 5).unwrap();
+        character
+            .sheet_mut()
+            .unwrap()
+            .short_rest(&[(pool, 1)], 5)
+            .unwrap();
         assert_eq!(character.sheet_mut().unwrap().hit_dice[0].spent, 2);
         assert_eq!(character.sheet_mut().unwrap().hit_points.current, 9);
     }
@@ -2628,7 +2662,12 @@ mod tests {
         character.set_name(String::new());
         character.sheet_mut().unwrap().abilities.strength = 42;
         character.sheet_mut().unwrap().hit_points.current = -1;
-        character.sheet_mut().unwrap().hit_points.death_saves.failures = 4;
+        character
+            .sheet_mut()
+            .unwrap()
+            .hit_points
+            .death_saves
+            .failures = 4;
         character.sheet_mut().unwrap().attacks.clear();
         character.sheet_mut().unwrap().inventory = vec![Item {
             id: Uuid::new_v4(),

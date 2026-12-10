@@ -275,9 +275,7 @@ fn a_character_and_its_avatar_round_trip_and_make_a_token() {
         .load(character.id)
         .expect("the copied character");
     assert_eq!(copied, character);
-    assert!(copy
-        .join(character.avatar().expect("an avatar"))
-        .is_file());
+    assert!(copy.join(character.avatar().expect("an avatar")).is_file());
 
     let token = store
         .token_for(
