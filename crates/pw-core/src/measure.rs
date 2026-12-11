@@ -40,6 +40,8 @@ pub enum MeasureMode {
     Circle,
     /// A cone from the first point, opening along the drag: the length.
     Cone,
+    /// An axis-aligned square from the first corner to the pointer: the side.
+    Square,
 }
 
 /// A measurement the DM can see on their map.
@@ -54,9 +56,66 @@ pub struct Measurement {
 }
 
 impl Measurement {
-    /// The line's length, or the circle's radius, in map pixels.
+    /// The drag's larger axis-aligned span, in map pixels.
+    ///
+    /// It is the square's side: the drag's longer dimension wins, and the
+    /// shorter one only decides which way the square grows.
+    pub fn side_pixels(&self) -> f32 {
+        (self.end.x - self.start.x)
+            .abs()
+            .max((self.end.y - self.start.y).abs())
+    }
+
+    /// The line's length, the circle's radius, the cone's length along its
+    /// axis, or the square's side, in map pixels.
     pub fn pixels(&self) -> f32 {
-        (self.end.x - self.start.x).hypot(self.end.y - self.start.y)
+        match self.mode {
+            MeasureMode::Square => self.side_pixels(),
+            _ => (self.end.x - self.start.x).hypot(self.end.y - self.start.y),
+        }
+    }
+
+    /// The square's four corners, starting at the drag's anchor and going
+    /// round the shape.
+    ///
+    /// The drag's larger dimension is the side, and each axis grows in the
+    /// direction the pointer moved, so the anchor is always a corner. A drag
+    /// with no extent on an axis grows that axis in the positive direction.
+    pub fn square_corners(&self) -> [Point; 4] {
+        let side = self.side_pixels();
+        let x = if self.end.x < self.start.x { -1.0 } else { 1.0 };
+        let y = if self.end.y < self.start.y { -1.0 } else { 1.0 };
+        [
+            self.start,
+            Point::new(self.start.x + x * side, self.start.y),
+            Point::new(self.start.x + x * side, self.start.y + y * side),
+            Point::new(self.start.x, self.start.y + y * side),
+        ]
+    }
+
+    /// Whether `point` lies inside the square, its edges included.
+    pub fn square_contains(&self, point: Point) -> bool {
+        let corners = self.square_corners();
+        let min_x = corners
+            .iter()
+            .map(|corner| corner.x)
+            .fold(f32::INFINITY, f32::min);
+        let max_x = corners
+            .iter()
+            .map(|corner| corner.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = corners
+            .iter()
+            .map(|corner| corner.y)
+            .fold(f32::INFINITY, f32::min);
+        let max_y = corners
+            .iter()
+            .map(|corner| corner.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        point.x >= min_x - 1e-6
+            && point.x <= max_x + 1e-6
+            && point.y >= min_y - 1e-6
+            && point.y <= max_y + 1e-6
     }
 
     /// A cone's apex: the first point of the drag.
@@ -148,7 +207,8 @@ impl Measurement {
     }
 
     /// The measured distance in the map's unit: the line's length, the
-    /// circle's radius, or the cone's length along its axis.
+    /// circle's radius, the cone's length along its axis, or the square's
+    /// side.
     ///
     /// `square_pixels` is the grid's square size in map pixels; one square is
     /// [`DEFAULT_CELL_FEET`] feet.
@@ -215,6 +275,60 @@ mod tests {
             mode: MeasureMode::Circle,
         };
         assert!((measurement.distance(MeasureUnit::Feet, 70.0) - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_square_uses_the_larger_drag_span_as_its_side() {
+        // A 70 by 20 drag is one grid square wide and only a third down.
+        let square = Measurement {
+            start: Point::new(10.0, 10.0),
+            end: Point::new(80.0, 30.0),
+            mode: MeasureMode::Square,
+        };
+        assert!((square.side_pixels() - 70.0).abs() < 1e-4);
+        assert!((square.distance(MeasureUnit::Feet, 70.0) - 5.0).abs() < 1e-4);
+        assert_eq!(square.text(MeasureUnit::Feet, 70.0), "5.0 ft");
+        assert_eq!(square.text(MeasureUnit::Metres, 70.0), "1.52 m");
+        // The drag is wider than it is tall, so the square is 70 by 70 and
+        // the anchor is its top-left corner.
+        assert_eq!(
+            square.square_corners(),
+            [
+                Point::new(10.0, 10.0),
+                Point::new(80.0, 10.0),
+                Point::new(80.0, 80.0),
+                Point::new(10.0, 80.0),
+            ]
+        );
+        assert!(square.square_contains(Point::new(45.0, 45.0)));
+        assert!(square.square_contains(Point::new(80.0, 80.0)));
+        assert!(!square.square_contains(Point::new(81.0, 45.0)));
+
+        // Dragging up and left grows the same side from the same anchor.
+        let up_left = Measurement {
+            end: Point::new(-60.0, 0.0),
+            ..square
+        };
+        assert_eq!(
+            up_left.square_corners(),
+            [
+                Point::new(10.0, 10.0),
+                Point::new(-60.0, 10.0),
+                Point::new(-60.0, -60.0),
+                Point::new(10.0, -60.0),
+            ]
+        );
+
+        // A drag taller than it is wide uses the height, so the square is
+        // still square while the pointer lies on its side.
+        let tall = Measurement {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(20.0, 70.0),
+            mode: MeasureMode::Square,
+        };
+        assert!((tall.side_pixels() - 70.0).abs() < 1e-4);
+        assert!((tall.distance(MeasureUnit::Feet, 70.0) - 5.0).abs() < 1e-4);
+        assert!(tall.square_contains(Point::new(60.0, 60.0)));
     }
 
     #[test]

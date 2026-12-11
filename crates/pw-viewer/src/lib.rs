@@ -770,7 +770,8 @@ impl Viewer {
     }
 }
 
-/// The Measure tool's line or circle and its number, as draw items.
+/// The Measure tool's line, circle, cone or square and its number, as draw
+/// items.
 ///
 /// Every stroke is painted twice - a dark halo under a light line - which is
 /// the DM's chrome's own treatment, so the players' picture reads on a bright
@@ -845,6 +846,26 @@ fn measure_items<'a>(
                 }
             }
         }
+        MeasureMode::Square => {
+            // The four sides are straight in map space, so projecting each
+            // corner and joining neighbours keeps the square under the map's
+            // zoom, pan and rotation.
+            let corners: Vec<Point> = measurement
+                .square_corners()
+                .into_iter()
+                .map(|corner| projection.map_to_screen(corner))
+                .collect();
+            for (width, color) in [(5.0, MEASURE_HALO_COLOR), (2.0, MEASURE_COLOR)] {
+                for index in 0..corners.len() {
+                    items.push(DrawItem::Line {
+                        start: corners[index],
+                        end: corners[(index + 1) % corners.len()],
+                        width,
+                        color,
+                    });
+                }
+            }
+        }
     }
 
     // A line and a cone mark their ends; a circle marks only its centre,
@@ -860,6 +881,11 @@ fn measure_items<'a>(
                 projection.map_to_screen(right),
             ]
         }
+        MeasureMode::Square => measurement
+            .square_corners()
+            .into_iter()
+            .map(|corner| projection.map_to_screen(corner))
+            .collect(),
     };
     for (dot_radius, color) in [(4.5, MEASURE_HALO_COLOR), (3.0, MEASURE_COLOR)] {
         for centre in dots.iter().copied() {
@@ -887,6 +913,28 @@ fn measure_items<'a>(
             start.x + (end.x - start.x) * 0.7,
             start.y + (end.y - start.y) * 0.7,
         ),
+        MeasureMode::Square => {
+            // The square's top edge in screen space, wherever the map's
+            // rotation put it, so the number stays above the shape.
+            let corners: Vec<Point> = measurement
+                .square_corners()
+                .into_iter()
+                .map(|corner| projection.map_to_screen(corner))
+                .collect();
+            let min_x = corners
+                .iter()
+                .map(|corner| corner.x)
+                .fold(f32::INFINITY, f32::min);
+            let max_x = corners
+                .iter()
+                .map(|corner| corner.x)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let min_y = corners
+                .iter()
+                .map(|corner| corner.y)
+                .fold(f32::INFINITY, f32::min);
+            Point::new((min_x + max_x) * 0.5, min_y)
+        }
     };
     let origin = Point::new(
         anchor.x,
@@ -1644,6 +1692,71 @@ mod tests {
                 _ => None,
             })
             .expect("the players' cone number");
+        assert_eq!(*players_text, expected);
+    }
+
+    #[test]
+    fn a_square_is_four_sides_its_corners_and_its_side_in_both_views() {
+        let map = MapDocument::new("Test", GridSpec::new(70, 700, 700));
+        let square = pw_core::measure::Measurement {
+            start: Point::new(140.0, 140.0),
+            end: Point::new(350.0, 210.0),
+            mode: pw_core::measure::MeasureMode::Square,
+        };
+        let list = Viewer::new(ViewOptions::default())
+            .with_measure(Some(square))
+            .build(&map, &projection());
+
+        assert_eq!(
+            list.items
+                .iter()
+                .filter(|item| matches!(item, DrawItem::Line { .. }))
+                .count(),
+            8,
+            "four sides, each with its halo"
+        );
+        assert_eq!(
+            list.items
+                .iter()
+                .filter(|item| matches!(item, DrawItem::Dot { .. }))
+                .count(),
+            8,
+            "four corners, each with its halo"
+        );
+        let expected = square.text(map.grid.measure_unit, map.grid.square_size as f32);
+        assert_eq!(expected, "15.0 ft", "the side, not the area");
+        let fill = list
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DrawItem::Text { text, color, .. } if *color == MEASURE_COLOR => Some(text),
+                _ => None,
+            })
+            .expect("the square's number");
+        assert_eq!(*fill, expected);
+
+        let players = Viewer::new(ViewOptions {
+            player_view: true,
+            ..Default::default()
+        })
+        .with_measure(Some(square))
+        .build(&map, &projection());
+        assert_eq!(
+            players
+                .items
+                .iter()
+                .filter(|item| matches!(item, DrawItem::Line { .. }))
+                .count(),
+            8
+        );
+        let players_text = players
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DrawItem::Text { text, color, .. } if *color == MEASURE_COLOR => Some(text),
+                _ => None,
+            })
+            .expect("the players' square number");
         assert_eq!(*players_text, expected);
     }
 
