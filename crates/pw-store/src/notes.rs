@@ -1249,6 +1249,126 @@ impl NoteStore {
         Ok(path_to_posix(&relative))
     }
 
+    /// Rename a folder, keeping everything it holds where it is.
+    ///
+    /// The folder keeps its place in the tree and its contents keep their
+    /// names and their order under it. Notes are pinned first (a note
+    /// without an `id:` would otherwise change its derived id when its path
+    /// changes), so a link that names a note keeps resolving. A name already
+    /// taken in the parent is refused, never merged into: renaming is not a
+    /// way to overwrite another folder, and `attachments` stays reserved.
+    ///
+    /// Returns the folder's path under `notes/` after the rename.
+    pub fn rename_folder(&self, relative_dir: &str, new_name: &str) -> Result<String, NoteError> {
+        let relative = validate_note_folder_path(relative_dir)?;
+        if relative.as_os_str().is_empty() {
+            return Err(NoteError::InvalidFolder {
+                name: relative_dir.to_string(),
+                reason: "the notes directory itself is not a folder to rename".to_string(),
+            });
+        }
+        let directory = self.notes_dir.join(&relative);
+        if !directory.is_dir() {
+            return Err(NoteError::NotAFolder { path: directory });
+        }
+        let name = validate_folder_name_with(
+            new_name,
+            RESERVED_NOTE_FOLDERS,
+            "that folder is reserved for a note's files",
+        )
+        .map_err(|error| NoteError::InvalidFolder {
+            name: new_name.trim().to_string(),
+            reason: match error {
+                crate::library::LibraryWriteError::InvalidFolder { reason, .. } => reason,
+                other => other.to_string(),
+            },
+        })?;
+        let parent_relative = relative
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(PathBuf::new());
+        let parent = self.notes_dir.join(&parent_relative);
+        let destination = parent.join(&name);
+        if destination == directory {
+            return Ok(path_to_posix(&relative));
+        }
+        if destination.exists() {
+            return Err(NoteError::Exists { path: destination });
+        }
+
+        // A note's id is its frontmatter's, or the path it sat at. Pin the
+        // ones that only had a path before the path changes.
+        self.pin_note_ids(&directory)?;
+
+        // A case-only rename on a case-insensitive filesystem addresses the
+        // same directory; the standard library moves it either way.
+        std::fs::rename(&directory, &destination).map_err(|error| NoteError::Move {
+            path: directory.clone(),
+            reason: error.to_string(),
+        })?;
+
+        let old_prefix = format!("{}/", path_to_posix(&relative));
+        let renamed_relative = path_to_posix(&parent_relative.join(&name));
+        let new_prefix = format!("{renamed_relative}/");
+        let order: Vec<String> = self
+            .order()
+            .into_iter()
+            .map(|key| match key.strip_prefix(&old_prefix) {
+                Some(rest) => format!("{new_prefix}{rest}"),
+                None => key,
+            })
+            .collect();
+        // A failed order write does not undo the rename: the folder is where
+        // the DM put it, and the preference falls back to the scan's order.
+        let _ = self.set_order(&order);
+        Ok(renamed_relative)
+    }
+
+    /// Write an `id:` into every note under `directory` that has none.
+    ///
+    /// The id is derived from the note's path, so a path change would change
+    /// it and every link that names it. Pinning is what makes a move or a
+    /// rename keep the note's identity.
+    fn pin_note_ids(&self, directory: &Path) -> Result<(), NoteError> {
+        let entries = std::fs::read_dir(directory).map_err(|error| NoteError::Read {
+            path: directory.to_path_buf(),
+            reason: error.to_string(),
+        })?;
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        children.sort();
+        for child in children {
+            let Ok(file_type) =
+                std::fs::symlink_metadata(&child).map(|metadata| metadata.file_type())
+            else {
+                continue;
+            };
+            if file_type.is_dir() {
+                self.pin_note_ids(&child)?;
+                continue;
+            }
+            if !file_type.is_file() || !is_markdown_file(&child) {
+                continue;
+            }
+            let relative = path_to_posix(
+                child
+                    .strip_prefix(&self.notes_dir)
+                    .unwrap_or(child.as_path()),
+            );
+            let loaded = self.load(&relative)?;
+            if !loaded.note.had_frontmatter_id() {
+                let mut note = loaded.note.clone();
+                note.frontmatter.set(
+                    FRONTMATTER_ID,
+                    serde_yaml::Value::String(note.id.to_string()),
+                );
+                self.save(&relative, &note)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Delete a folder by moving everything in it up one level.
     ///
     /// A note is never deleted with its folder. Notes are pinned first (a
@@ -3343,6 +3463,106 @@ mod tests {
             store.index().unresolved
         );
         assert_eq!(moved.relative_path, "lore/plan.md");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn renaming_a_folder_keeps_its_notes_subfolders_order_and_ids() {
+        let directory = note_campaign("rename-folder");
+        let store = NoteStore::new(&directory);
+        store.create_folder("lore/old").unwrap();
+        let hall = store.create_in(Some("lore"), "Hall", "# Hall\n").unwrap();
+        let deep = store
+            .create_in(Some("lore/old"), "Deep", "# Deep\n")
+            .unwrap();
+        std::fs::write(directory.join("notes/lore/pic.png"), b"png").unwrap();
+        store
+            .set_order(&["lore/hall.md".to_string(), "lore/old/deep.md".to_string()])
+            .unwrap();
+
+        let renamed = store.rename_folder("lore", "legend").unwrap();
+        assert_eq!(renamed, "legend");
+        assert!(!directory.join("notes/lore").exists());
+        assert!(directory.join("notes/legend/hall.md").is_file());
+        assert!(directory.join("notes/legend/old/deep.md").is_file());
+        assert!(
+            directory.join("notes/legend/pic.png").is_file(),
+            "a file that is not a note moves with its folder"
+        );
+
+        let index = store.index();
+        assert!(index.folders.contains(&"legend".to_string()));
+        assert!(index.folders.contains(&"legend/old".to_string()));
+        assert_eq!(
+            index.note(hall.note.id).unwrap().relative_path,
+            "legend/hall.md",
+            "the note keeps its id through the rename"
+        );
+        assert_eq!(
+            index.note(deep.note.id).unwrap().relative_path,
+            "legend/old/deep.md"
+        );
+        assert_eq!(
+            store.order(),
+            vec![
+                "legend/hall.md".to_string(),
+                "legend/old/deep.md".to_string()
+            ],
+            "the preference follows the folder"
+        );
+
+        // A nested folder renames in place, under its own parent.
+        let deep_renamed = store.rename_folder("legend/old", "ancient").unwrap();
+        assert_eq!(deep_renamed, "legend/ancient");
+        assert!(directory.join("notes/legend/ancient/deep.md").is_file());
+        assert_eq!(
+            store.order(),
+            vec![
+                "legend/hall.md".to_string(),
+                "legend/ancient/deep.md".to_string()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn renaming_a_folder_refuses_a_taken_or_reserved_name() {
+        let directory = note_campaign("rename-refused");
+        let store = NoteStore::new(&directory);
+        store.create_folder("lore").unwrap();
+        store.create_folder("keep").unwrap();
+        store.create_in(Some("lore"), "Hall", "# Hall\n").unwrap();
+
+        let taken = store.rename_folder("lore", "keep").unwrap_err();
+        assert!(
+            matches!(taken, NoteError::Exists { .. }),
+            "a rename never merges into another folder: {taken:?}"
+        );
+        assert!(directory.join("notes/lore/hall.md").is_file());
+        assert!(directory.join("notes/keep").is_dir());
+
+        let reserved = store.rename_folder("lore", "attachments").unwrap_err();
+        assert!(matches!(reserved, NoteError::InvalidFolder { .. }));
+        let path = store.rename_folder("lore", "a/b").unwrap_err();
+        assert!(matches!(path, NoteError::InvalidFolder { .. }));
+        assert!(directory.join("notes/lore/hall.md").is_file());
+
+        let missing = store.rename_folder("nowhere", "elsewhere").unwrap_err();
+        assert!(matches!(missing, NoteError::NotAFolder { .. }));
+        let root = store.rename_folder("", "top").unwrap_err();
+        assert!(matches!(root, NoteError::InvalidFolder { .. }));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn renaming_a_folders_same_name_is_a_no_op() {
+        let directory = note_campaign("rename-same");
+        let store = NoteStore::new(&directory);
+        store.create_folder("lore").unwrap();
+        let note = store.create_in(Some("lore"), "Hall", "# Hall\n").unwrap();
+        assert_eq!(store.rename_folder("lore", "lore").unwrap(), "lore");
+        assert!(directory.join("notes/lore/hall.md").is_file());
+        assert!(store.index().note(note.note.id).is_some());
         let _ = std::fs::remove_dir_all(&directory);
     }
 
