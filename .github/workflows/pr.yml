@@ -1,0 +1,59 @@
+name: PR
+
+# Per-pull-request checks for a public repository. The release workflow
+# (ci.yml) stays tag- and dispatch-only; this one runs on a pull request and
+# nothing else, so a fork PR needs no secret and gets no write token.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+# One run per pull request. A new push cancels the run it replaces, so a busy
+# PR does not bill a queue of stale test runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # No incremental state and no debug info: the release job sets the same,
+  # and a test reads none of those bytes.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  fmt:
+    name: fmt (1.100.1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  test:
+    name: test (1.100.1)
+    runs-on: ubuntu-24.04
+    # The release workflow measures a cold workspace test at under ten
+    # minutes. Thirty is headroom for a slow runner, not for a hang.
+    timeout-minutes: 30
+    env:
+      # The runner has four cores. The wrapper caps at two unless told
+      # otherwise, and two would double the billed wall time.
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      # The whole workspace, as ci.yml runs it: the crates are one product,
+      # and a PR must not pass because only the package named in it was
+      # tested.
+      - run: tools/dev/cargo.sh test --workspace --locked
