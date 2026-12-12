@@ -95,8 +95,10 @@ dispositivo.
 ## Estado
 
 Esto es el núcleo de un producto que todavía se está construyendo. El
-cliente de escritorio funciona hoy sobre él; el cliente web, los compañeros
-móviles y el servidor todavía no existen.
+cliente de escritorio
+([`planeweaver-desktop`](https://github.com/planeweaver-app/planeweaver-desktop))
+funciona hoy sobre él; el cliente web, los compañeros móviles y el servidor
+todavía no existen.
 
 ## Licencia
 
@@ -108,3 +110,6 @@ Los gráficos son CC BY 4.0; el nombre y el icono se rigen por una
 [política de marcas](https://github.com/planeweaver-app/.github/blob/main/TRADEMARK.md).
 El mapa de batalla de las imágenes es el *Spooky Mausoleum* de DiceGrimorium
 y no queda cubierto por esta licencia.
+
+Los informes de seguridad van por el canal privado de vulnerabilidades de
+GitHub; ver [`SECURITY.md`](SECURITY.md).

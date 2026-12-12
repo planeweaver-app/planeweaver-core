@@ -13,3 +13,7 @@ the application's own brush through its own paint path.
 
 The map is the *Spooky Mausoleum* by DiceGrimorium (Patreon). It is the
 authors' work and is not covered by this repository's licence.
+
+`platform.png` is not a capture: it is the project's own diagram of how the
+pieces fit, published under CC BY 4.0 (attribution: "Planeweaver platform
+diagram, © Daniel Cancelas, CC BY 4.0").

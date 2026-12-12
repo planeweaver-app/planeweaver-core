@@ -1,11 +1,12 @@
 # The ABI version 2 fixture
 
-This is the sample extension from the `planeweaver-extensions` repository,
+This is the sample extension from the Planeweaver extensions repository
+(not public yet; it ships with the extension SDK's first release),
 built for `wasm32-unknown-unknown` with `pw-extension-sdk`. `wasm_loader.rs`
 loads `pw_ext_sample.wasm` through `pw-extension-host` and compares the
 overlay bytes with `overlay.json`.
 
-Provenance: `planeweaver-extensions` at commit `277c097`, crate
+Provenance: that repository at commit `277c097`, crate
 `pw-ext-sample`, built with
 
 ```sh

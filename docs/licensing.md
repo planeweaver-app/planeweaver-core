@@ -9,8 +9,8 @@ Planeweaver's core is **AGPL-3.0-or-later** with one deliberate exception.
 
 Apache-2.0 is one-way compatible with AGPL-3.0: the host may depend on the
 SDK, and the combined product stays AGPL-3.0-or-later. The full texts are
-[`LICENSE`](LICENSE) and
-[`crates/pw-extension-sdk/LICENSE`](crates/pw-extension-sdk/LICENSE).
+[`LICENSE`](../LICENSE) and
+[`crates/pw-extension-sdk/LICENSE`](../crates/pw-extension-sdk/LICENSE).
 
 The extensions repository is Apache-2.0 as a whole: it contains example code
 and the catalogue that third parties copy. A third-party extension keeps

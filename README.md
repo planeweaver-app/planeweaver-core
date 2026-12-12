@@ -73,7 +73,7 @@ server arbitrating.
 The package names are `planeweaver-*`; the library names are `pw_*`, so the
 crates are used as `pw_core`, `pw_viewer` and so on.
 
-The dependency rules that keep this from tangling are in
+The crate boundaries, the dependency rules that keep them from tangling and
 the decisions behind them are in
 [`docs/architecture.md`](docs/architecture.md).
 
@@ -91,9 +91,10 @@ cargo check -p planeweaver-core -p planeweaver-viewer \
 
 ## Status
 
-This is the core of a product that is still being built. The desktop
-client runs on it today; the browser client, the mobile companions and the
-server do not exist yet.
+This is the core of a product that is still being built. The desktop client
+([`planeweaver-desktop`](https://github.com/planeweaver-app/planeweaver-desktop))
+runs on it today; the browser client, the mobile companions and the server do
+not exist yet.
 
 ## Licence
 
@@ -105,3 +106,6 @@ The artwork is CC BY 4.0; the name and icon carry a
 [trademark policy](https://github.com/planeweaver-app/.github/blob/main/TRADEMARK.md).
 The battle map in the pictures is the *Spooky Mausoleum* by DiceGrimorium and
 is not covered by this licence.
+
+Security reports go through GitHub's private vulnerability reporting; see
+[`SECURITY.md`](SECURITY.md).

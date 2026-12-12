@@ -23,9 +23,9 @@ everything around it that does not need a window.
                          └──────── pw-backend (server)
 ```
 
-Every box left of the server is built from this repository. `pw-desktop`,
-`pw-web` and `pw-backend` live in their own repositories and consume these
-crates from crates.io, pinned exactly.
+Every box left of the server is built from these crates. `pw-desktop`,
+`pw-web` and `pw-backend` live in their own repositories and consume this one
+from git, pinned to an exact revision.
 
 ## The rules
 

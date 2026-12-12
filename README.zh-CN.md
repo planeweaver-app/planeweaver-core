@@ -81,8 +81,9 @@ cargo check -p planeweaver-core -p planeweaver-viewer \
 
 ## 状态
 
-这是一个仍在建设中的产品的内核。桌面客户端今天就跑在它上面；浏览器客户端、
-手机伴侣和服务器还不存在。
+这是一个仍在建设中的产品的内核。桌面客户端
+（[`planeweaver-desktop`](https://github.com/planeweaver-app/planeweaver-desktop)）
+今天就跑在它上面；浏览器客户端、手机伴侣和服务器还不存在。
 
 ## 许可
 
@@ -92,3 +93,5 @@ AGPL-3.0-or-later，但 `planeweaver-extension-sdk` 是 Apache-2.0，这样第�
 美术资源为 CC BY 4.0；名称与图标适用
 [商标政策](https://github.com/planeweaver-app/.github/blob/main/TRADEMARK.md)。
 图片中的战斗地图是 DiceGrimorium 的 *Spooky Mausoleum*，不适用本许可。
+
+安全问题请通过 GitHub 的私密漏洞报告提交；见 [`SECURITY.md`](SECURITY.md)。
