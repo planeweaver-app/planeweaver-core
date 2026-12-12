@@ -20,7 +20,8 @@ struct Item {
     /// zw its size, both in texture coordinates. Unused by other kinds.
     atlas: vec4<f32>,
     /// For a token: x is its rotation in degrees, clockwise on screen,
-    /// about the rectangle's centre. Zero for every other kind.
+    /// about the rectangle's centre; y is 1 for an image cut to a circle
+    /// (a token's picture) and 0 otherwise. Zero for every other kind.
     transform: vec4<f32>,
 };
 
@@ -95,7 +96,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     if (kind == KIND_IMAGE) {
         let texel = textureSample(texture, fog_sampler, in.uv);
-        return vec4<f32>(texel.rgb * item.colour.rgb, texel.a * item.colour.a);
+        var alpha = texel.a;
+        // `transform.y` is the image's outline: 1 when it is a token whose
+        // picture is the disc its ring and marker already draw. The cut is
+        // measured in the quad's own coordinates, so it turns with the token
+        // and is the same circle at every zoom. `fwidth` keeps the rim one
+        // pixel soft, so a large token does not show a staircase.
+        if (item.transform.y > 0.5) {
+            let distance = length(in.uv - vec2<f32>(0.5, 0.5));
+            let edge = max(fwidth(distance), 0.0005);
+            alpha = alpha * (1.0 - smoothstep(0.5 - edge, 0.5, distance));
+        }
+        return vec4<f32>(texel.rgb * item.colour.rgb, alpha * item.colour.a);
     }
 
     if (kind == KIND_GRID) {

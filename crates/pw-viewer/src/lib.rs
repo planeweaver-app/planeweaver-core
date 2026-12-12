@@ -201,6 +201,23 @@ impl From<TokenColor> for Rgba {
     }
 }
 
+/// The outline an image is cut to inside its destination rectangle.
+///
+/// The shape belongs to the item, not to a parent, because a backend's clip
+/// rectangle is a different thing: it is applied to a whole group and does
+/// not reach a picture the way a corner radius reaches a UI image. A token's
+/// picture is a disc because the ring and the marker are discs; the map and
+/// its overlays fill their rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageShape {
+    /// The whole rectangle: the map, an overlay.
+    #[default]
+    Square,
+    /// The largest circle that fits the rectangle, so a token's photo meets
+    /// its ring instead of showing four corners under it.
+    Circle,
+}
+
 /// Something the backend has to draw.
 ///
 /// The fog is **borrowed**, not copied. At the measured resolution of 2048
@@ -223,6 +240,9 @@ pub enum DrawItem<'a> {
         /// centre. Zero for the map and its overlays; a token image turns
         /// with its token.
         rotation: f32,
+        /// The outline the picture is cut to. A token's picture is a circle;
+        /// everything else fills its rectangle.
+        shape: ImageShape,
     },
     /// The fog of war, as a per-cell mask.
     ///
@@ -526,6 +546,7 @@ impl Viewer {
                 tint: None,
                 clip: None,
                 rotation,
+                shape: ImageShape::Square,
             });
         }
 
@@ -641,6 +662,10 @@ impl Viewer {
                     tint: None,
                     clip: None,
                     rotation,
+                    // A token's picture reads as the disc the marker and the
+                    // selection ring already draw, at any rotation: the cut is
+                    // in the item's own rectangle, which turns with it.
+                    shape: ImageShape::Circle,
                 }),
                 // A token with no image is a marker: a disc in the token's
                 // own colour. A token with an image is drawn as that image.
@@ -1406,6 +1431,38 @@ mod tests {
             })
             .expect("the token's image");
         assert_eq!(rotation, 120.0);
+    }
+
+    #[test]
+    fn a_token_image_is_a_circle_and_the_map_is_not() {
+        // The token's ring and its colour-only marker are discs, so the
+        // picture has to be one too: four square corners under a circular
+        // ring is the defect this decides against, and a backend cannot
+        // infer the shape from the asset or from the token.
+        let mut map = one_token(true);
+        map.tokens[0].image = Some(AssetRef::new("scout"));
+
+        let list = Viewer::new(ViewOptions::default()).build(&map, &projection());
+        let shapes: Vec<(&str, ImageShape)> = list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DrawItem::Image { asset, shape, .. } => Some((asset.as_str(), *shape)),
+                _ => None,
+            })
+            .collect();
+        let token = shapes
+            .iter()
+            .find(|(asset, _)| *asset == "scout")
+            .expect("the token's image");
+        assert_eq!(token.1, ImageShape::Circle, "a token's picture is a disc");
+        assert!(
+            shapes
+                .iter()
+                .filter(|(asset, _)| *asset != "scout")
+                .all(|(_, shape)| *shape == ImageShape::Square),
+            "the map and its overlays fill their rectangle: {shapes:?}"
+        );
     }
 
     #[test]

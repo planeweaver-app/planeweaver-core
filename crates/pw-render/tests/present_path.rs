@@ -230,6 +230,7 @@ fn map_item() -> DrawItem<'static> {
         tint: None,
         clip: None,
         rotation: 0.0,
+        shape: pw_viewer::ImageShape::Square,
     }
 }
 

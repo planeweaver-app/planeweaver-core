@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use pw_core::fog::{CellRegion, EdgeSmoothing, FogGrid, FogTexture};
 use pw_core::map::AssetRef;
-use pw_viewer::{DrawItem, DrawList};
+use pw_viewer::{DrawItem, DrawList, ImageShape};
 
 use crate::RenderError;
 
@@ -615,6 +615,7 @@ impl Renderer {
                     opacity,
                     tint,
                     rotation,
+                    shape,
                     ..
                 } => {
                     if !self.textures.contains_key(asset.as_str()) {
@@ -655,6 +656,7 @@ impl Renderer {
                         colour,
                         grid: (0.0, 0.0, 0.0),
                         rotation: *rotation,
+                        shape: *shape,
                         atlas: None,
                         key: asset.as_str().to_string(),
                     });
@@ -676,6 +678,7 @@ impl Renderer {
                         },
                         grid: (0.0, 0.0, 0.0),
                         rotation: *rotation,
+                        shape: ImageShape::Square,
                         atlas: None,
                         key: FOG_KEY.to_string(),
                     });
@@ -693,6 +696,7 @@ impl Renderer {
                         },
                         grid: (0.0, 0.0, 0.0),
                         rotation: 0.0,
+                        shape: ImageShape::Square,
                         atlas: None,
                         key: WHITE_KEY.to_string(),
                     });
@@ -716,6 +720,7 @@ impl Renderer {
                         },
                         grid: (*cell_size, origin.x, origin.y),
                         rotation: *rotation,
+                        shape: ImageShape::Square,
                         atlas: None,
                         key: WHITE_KEY.to_string(),
                     });
@@ -739,6 +744,7 @@ impl Renderer {
                         },
                         grid: (0.0, 0.0, 0.0),
                         rotation: *rotation,
+                        shape: ImageShape::Square,
                         atlas: None,
                         key: WHITE_KEY.to_string(),
                     });
@@ -758,6 +764,7 @@ impl Renderer {
                         },
                         grid: (0.0, 0.0, 0.0),
                         rotation: 0.0,
+                        shape: ImageShape::Square,
                         atlas: None,
                         key: WHITE_KEY.to_string(),
                     });
@@ -784,6 +791,7 @@ impl Renderer {
                         },
                         grid: (0.0, 0.0, 0.0),
                         rotation: 0.0,
+                        shape: ImageShape::Square,
                         atlas: None,
                         key: WHITE_KEY.to_string(),
                     });
@@ -818,6 +826,7 @@ impl Renderer {
                         },
                         grid: (0.0, 0.0, 0.0),
                         rotation,
+                        shape: ImageShape::Square,
                         atlas: None,
                         key: WHITE_KEY.to_string(),
                     });
@@ -847,6 +856,7 @@ impl Renderer {
                         // shader turns it into the ring's inner edge.
                         grid: ((width / radius.max(1.0)).clamp(0.0, 1.0), 0.0, 0.0),
                         rotation: 0.0,
+                        shape: ImageShape::Square,
                         atlas: None,
                         key: WHITE_KEY.to_string(),
                     });
@@ -874,6 +884,7 @@ impl Renderer {
                         // A dot is the same circle with no hole.
                         grid: (1.0, 0.0, 0.0),
                         rotation: 0.0,
+                        shape: ImageShape::Square,
                         atlas: None,
                         key: WHITE_KEY.to_string(),
                     });
@@ -909,6 +920,7 @@ impl Renderer {
                         },
                         grid: (0.0, 0.0, 0.0),
                         rotation: 0.0,
+                        shape: ImageShape::Square,
                         atlas: Some(entry.rect),
                         key: ATLAS_KEY.to_string(),
                     });
@@ -951,7 +963,15 @@ impl Renderer {
             ]);
             slot.extend_from_slice(&[width, height, 1.0 / width, 1.0 / height]);
             slot.extend_from_slice(&[atlas_u, atlas_v, atlas_dx, atlas_dy]);
-            slot.extend_from_slice(&[draw.rotation, 0.0, 0.0, 0.0]);
+            // transform.x is the rotation; transform.y is the image's
+            // outline, 1.0 when it is a circle. The shader cuts the disc in
+            // the quad's own coordinates, so it turns with the token.
+            let round = if draw.shape == ImageShape::Circle {
+                1.0
+            } else {
+                0.0
+            };
+            slot.extend_from_slice(&[draw.rotation, round, 0.0, 0.0]);
             self.queue
                 .write_buffer(&self.uniforms, offset, bytemuck::cast_slice(&slot));
         }
@@ -1547,6 +1567,9 @@ struct Draw {
     grid: (f32, f32, f32),
     /// The rotation in degrees, for a token's image or marker.
     rotation: f32,
+    /// The outline an image is cut to. The shader reads it from the token
+    /// transform's y, so it costs no extra uniform slot.
+    shape: ImageShape,
     /// The label's rectangle in the atlas, for the text.
     ///
     /// It stays in texels here and becomes texture coordinates only when the
@@ -2616,6 +2639,7 @@ mod tests {
                 tint: None,
                 clip: None,
                 rotation: 0.0,
+                shape: pw_viewer::ImageShape::Square,
             }],
             viewport: pw_core::Rect::new(0.0, 0.0, 63.0, 4.0),
             culled: 0,
@@ -2639,6 +2663,80 @@ mod tests {
                 rgb_at_width(&pixels, 63, x, y),
                 FLAT_MAP,
                 "the image's own byte at {x},{y}"
+            );
+        }
+    }
+
+    /// A token's picture is cut to the circle its ring draws: its four
+    /// corners show the map, never the photo, at any rotation. The map's own
+    /// image keeps its corners, so the cut belongs to the token and not to
+    /// the renderer.
+    #[test]
+    fn a_circular_token_image_leaves_its_corners_to_the_map() {
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU on this machine: the renderer was not exercised");
+            return;
+        };
+        /// The battle map under the token.
+        const BACKGROUND: (u8, u8, u8) = (10, 40, 20);
+
+        let list = |rotation: f32, shape: ImageShape| DrawList {
+            items: vec![
+                DrawItem::Rect {
+                    dest: pw_core::Rect::new(0.0, 0.0, 64.0, 64.0),
+                    color: pw_viewer::Rgba::new(10.0 / 255.0, 40.0 / 255.0, 20.0 / 255.0, 1.0),
+                },
+                DrawItem::Image {
+                    asset: AssetRef::new("photo"),
+                    dest: pw_core::Rect::new(0.0, 0.0, 64.0, 64.0),
+                    opacity: 1.0,
+                    tint: None,
+                    clip: None,
+                    rotation,
+                    shape,
+                },
+            ],
+            viewport: pw_core::Rect::new(0.0, 0.0, 64.0, 64.0),
+            culled: 0,
+        };
+
+        let corners = [(1, 1), (62, 1), (1, 62), (62, 62)];
+        for rotation in [0.0, 30.0, 90.0] {
+            let mut renderer = Renderer::new(
+                device.clone(),
+                queue.clone(),
+                wgpu::TextureFormat::Rgba8Unorm,
+            )
+            .expect("the renderer");
+            let pixels = renderer
+                .render_to_pixels(&list(rotation, ImageShape::Circle), 64, 64, &mut FlatMap)
+                .expect("the pixels");
+            for (x, y) in corners {
+                assert_eq!(
+                    rgb_at_width(&pixels, 64, x, y),
+                    BACKGROUND,
+                    "at {rotation} degrees the corner {x},{y} is the map, not the photo"
+                );
+            }
+            assert_eq!(
+                rgb_at_width(&pixels, 64, 32, 32),
+                FLAT_MAP,
+                "at {rotation} degrees the centre is the photo"
+            );
+        }
+
+        // The same frame with the rectangle's default: the map image's own
+        // case, whose corners are the picture.
+        let mut renderer =
+            Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm).expect("the renderer");
+        let pixels = renderer
+            .render_to_pixels(&list(0.0, ImageShape::Square), 64, 64, &mut FlatMap)
+            .expect("the pixels");
+        for (x, y) in corners {
+            assert_eq!(
+                rgb_at_width(&pixels, 64, x, y),
+                FLAT_MAP,
+                "a square image keeps its corner {x},{y}"
             );
         }
     }
